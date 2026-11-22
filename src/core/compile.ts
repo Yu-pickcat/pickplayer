@@ -816,6 +816,13 @@ export class Compiler {
       }
       case 'logic_negate':
         return `(!${this.bIn(b.inputs['BOOL'])})`;
+      case 'logic_ternary': {
+        // 三元表达式：condition ? ifTrue : ifFalse，值类型不定，两侧原样返回
+        const cond = this.bIn(b.inputs['condition']);
+        const a = this.inputExpr(b.inputs['ifTrue']);
+        const c = this.inputExpr(b.inputs['ifFalse']);
+        return `(${cond} ? ${a} : ${c})`;
+      }
       case 'text_join': {
         const parts: string[] = [];
         for (const k of Object.keys(b.inputs).sort()) {

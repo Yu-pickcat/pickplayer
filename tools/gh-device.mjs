@@ -30,16 +30,23 @@ const deadline = Date.now() + Number(codeJson.expires_in ?? 900) * 1000;
 
 while (Date.now() < deadline) {
   await new Promise((r) => setTimeout(r, interval));
-  const r = await fetch('https://github.com/login/oauth/access_token', {
-    method: 'POST',
-    headers: { Accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      client_id: CLIENT_ID,
-      device_code: codeJson.device_code,
-      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-    }),
-  });
-  const j = await r.json();
+  let j = null;
+  try {
+    const r = await fetch('https://github.com/login/oauth/access_token', {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: CLIENT_ID,
+        device_code: codeJson.device_code,
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+      }),
+    });
+    j = await r.json();
+  } catch (e) {
+    // 网络抖动（ECONNRESET 等）不算失败，继续等
+    console.log(`轮询重试（${String((e && e.message) || e).slice(0, 60)}）`);
+    continue;
+  }
   if (j.access_token) {
     fs.writeFileSync('.gh-token', j.access_token);
     const who = await fetch('https://api.github.com/user', {

@@ -13,3 +13,5 @@ ext-probe/
 archive/
 archive/
 .gh-token
+ext/_metadata/
+.tmp-auditnode/

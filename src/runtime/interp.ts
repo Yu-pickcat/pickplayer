@@ -111,6 +111,10 @@ function evalExpr(w: World, b: Block, ctx: Ctx): unknown {
     }
     case 'logic_negate':
       return !w.bool(evalInput(w, b, 'BOOL', ctx));
+    case 'logic_ternary':
+      return w.bool(evalInput(w, b, 'condition', ctx))
+        ? evalInput(w, b, 'ifTrue', ctx)
+        : evalInput(w, b, 'ifFalse', ctx);
     case 'text_join': {
       let s = '';
       for (const k of Object.keys(b.inputs).sort()) if (k.startsWith('ADD')) s += w.str(evalInput(w, b, k, ctx));
@@ -220,6 +224,14 @@ function* interpretStatement(w: World, actor: RuntimeActor, b: Block, ctx: Ctx):
     case 'wait':
       yield w.num(evalInput(w, b, 'time', ctx));
       return;
+    case 'wait_until': {
+      // 等待直到条件成立：每帧检查一次，成立即继续
+      const key = b.inputs['condition'] !== undefined ? 'condition' : 'CONDITION';
+      while (!w.bool(evalInput(w, b, key, ctx))) {
+        if (w.gate()) yield 0;
+      }
+      return;
+    }
     case 'console_log':
       w.log(evalInput(w, b, 'console_log', ctx));
       return;
