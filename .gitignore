@@ -1,0 +1,15 @@
+node_modules/
+dist/
+reference/
+works/
+.tools/
+.chrome-profile/
+.chrome-ext-profile/
+.edge-profile/
+ext-probe/
+*.log
+*.zip
+.DS_Store
+archive/
+archive/
+.gh-token

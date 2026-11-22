@@ -1,0 +1,1127 @@
+/** 运行时世界：变量、角色状态、广播、画笔、提问。
+ *  编译出的 JS 直接调用这些方法；解释器走同一套 API，保证两条路径语义一致。 */
+
+import type { Actor, Broadcast, Project, Scene, Style } from '../core/model';
+import type { AssetPool } from '../render/stage2d';
+import { AudioBank } from './audio';
+
+export interface RuntimeActor {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  rotation: number;
+  scale: number;
+  visible: boolean;
+  styleId: string;
+  isClone: boolean;
+  parentId: string | null;
+  /** 克隆编号（本体为 undefined，克隆体从 1 起递增），对应「克隆体编号」积木 */
+  cloneIndex?: number;
+  /** 角色级变量（KN 支持） */
+  locals: Map<string, unknown>;
+  /** 图层偏移：正数向顶层，负数向底层（Kitten 3 的「设置层级」） */
+  layer?: number;
+}
+
+export interface Box {
+  text: string;
+  size: number;
+  align: 'left' | 'center' | 'right';
+}
+
+export type ThreadFactory = (world: World, actor: RuntimeActor) => Generator<unknown, void, unknown>;
+
+/** 全局变量表：固定形状 plain object 存储（编译代码直接属性访问，JIT 友好），对外保留 Map 风格接口 */
+export class VarTable {
+  readonly raw: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  get(id: string): unknown { return this.raw[id]; }
+  set(id: string, value: unknown): this { this.raw[id] = value; return this; }
+  has(id: string): boolean { return this.raw[id] !== undefined; }
+  /** 不真删键（保持形状稳定），置 undefined 等效 */
+  delete(id: string): boolean { const had = this.raw[id] !== undefined; this.raw[id] = undefined; return had; }
+  *entries(): IterableIterator<[string, unknown]> {
+    for (const k of Object.keys(this.raw)) {
+      const v = this.raw[k];
+      if (v !== undefined) yield [k, v];
+    }
+  }
+  values(): IterableIterator<unknown> {
+    const self = this;
+    return (function* () { for (const [, v] of self.entries()) yield v; })();
+  }
+}
+
+export interface ProcEntry {
+  id: string;
+  name: string;
+  params: { id: string; name: string; kind: string }[];
+  /** 过程体（解释回退用） */
+  body?: import('../core/model').Block | null;
+  /** 已编译或解释的过程实现（由调度器注入） */
+  impl?: (w: World, a: RuntimeActor | null, args: unknown[]) => Generator<unknown, unknown, unknown>;
+}
+
+export class World {
+  readonly project: Project;
+  readonly scene: Scene;
+  readonly vars = new VarTable();
+  readonly lists = new VarTable();
+  readonly actors = new Map<string, RuntimeActor>();
+  readonly broadcastNames = new Map<string, string>();
+  readonly pool: AssetPool;
+  readonly ctx: CanvasRenderingContext2D | null;
+
+  /** 当前正在运行的线程所属角色（供变量作用域使用） */
+  current: RuntimeActor | null = null;
+  answer = '';
+
+  /** 声音层：真实播放作品音效（WebAudio） */
+  readonly audio: AudioBank;
+
+  /** 画笔层：P1 用记录式绘制，P3 换 GPU */
+  penLines: { text: string; x: number; y: number; size: number; align: string }[] = [];
+  showFps = false;
+
+  /** 角色特效（颜色/像素化/虚化等），渲染层读取 */
+  readonly effects = new Map<string, number>();
+  /** 请求切换的屏幕（由调度器在帧边界应用） */
+  requestedScene: string | null = null;
+  /** 请求重新开始整个作品（宿主在帧边界重建运行态） */
+  requestRestart = false;
+  /** 计时器 */
+  timerRunning = false;
+  timerBase = 0;
+  timerFrozen = 0;
+  /** 舞台 HUD（计时器/变量显示器） */
+  hudTimer = false;
+  hudVars = false;
+  /** 指针按下状态（宿主写入，供 mouse_down 表达式读取） */
+  pointerDown = false;
+  /** 当前用户昵称（username_get 表达式，宿主可注入） */
+  userName = '';
+  /** 指针坐标（宿主写入） */
+  pointerX = 0;
+  pointerY = 0;
+  /** 最近一次广播携带的参数（received_broadcast 表达式） */
+  broadcastParam: unknown = 0;
+  private cloneSeq = 0;
+
+  currentThread: Generator<unknown, void, unknown> | null = null;
+
+  constructor(project: Project, scene: Scene, pool: AssetPool, ctx: CanvasRenderingContext2D | null) {
+    this.project = project;
+    this.scene = scene;
+    this.pool = pool;
+    this.ctx = ctx;
+    this.audio = new AudioBank(project.audios);
+    for (const v of project.variables.values()) this.vars.set(v.id, v.value);
+    for (const [id, l] of project.lists) this.lists.set(id, l.value.slice());
+    for (const [id, b] of project.broadcasts) this.broadcastNames.set(b.name, id);
+    for (const actorId of scene.actorIds) {
+      const a = project.actorMap.get(actorId);
+      if (!a) continue;
+      this.actors.set(actorId, this.spawn(a));
+    }
+  }
+
+  private spawn(a: Actor): RuntimeActor {
+    return {
+      id: a.id,
+      name: a.name,
+      x: a.x,
+      y: a.y,
+      rotation: a.rotation,
+      scale: a.scale,
+      visible: a.visible,
+      styleId: a.currentStyleId || a.styles[0] || '',
+      isClone: false,
+      parentId: null,
+      locals: new Map(),
+    };
+  }
+
+  // ---- 值语义 ----
+  /** KN 数字语义：空串/非数 → 0，其余按 JS Number */
+  num(v: unknown): number {
+    if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'string') {
+      if (v.trim() === '') return 0;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    }
+    if (Array.isArray(v)) return v.length ? this.num(v[0]) : 0;
+    return 0;
+  }
+
+  str(v: unknown): string {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return '0';
+      // 与 JS 一致的数字转字符串；避免 -0
+      return String(Object.is(v, -0) ? 0 : v);
+    }
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    if (v === null || v === undefined) return '';
+    if (Array.isArray(v)) return v.join(',');
+    return String(v);
+  }
+
+  bool(v: unknown): boolean {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0;
+    if (typeof v === 'string') {
+      const s = v.trim().toLowerCase();
+      return s !== '' && s !== '0' && s !== 'false';
+    }
+    return false;
+  }
+
+  // ---- 变量 ----
+  getVar(id: string): unknown {
+    const local = this.current?.locals.get(id);
+    if (local !== undefined) return local;
+    const v = this.vars.get(id);
+    return v === undefined ? 0 : v;
+  }
+
+  setVar(id: string, value: unknown): void {
+    if (this.current && this.current.locals.has(id)) {
+      this.current.locals.set(id, value);
+      return;
+    }
+    this.vars.set(id, value);
+  }
+
+  // ---- 列表 ----
+  getList(id: string): unknown[] {
+    let list = this.lists.get(id) as unknown[] | undefined;
+    if (!list) {
+      const seed = this.vars.get(id);
+      list = Array.isArray(seed) ? seed.slice() : [];
+      this.lists.set(id, list);
+      this.vars.delete(id);
+    }
+    return list;
+  }
+
+  /** 追加一个元素 */
+  listAppend(id: string, v: unknown): void {
+    this.getList(id).push(v);
+  }
+
+  /** 插入到第 i 个位置（1 基） */
+  listInsert(id: string, idx: unknown, v: unknown): void {
+    const list = this.getList(id);
+    const n = Math.round(this.num(idx)) || 1;
+    const at = Math.max(0, Math.min(list.length, n - 1));
+    list.splice(at, 0, v);
+  }
+
+  /** 替换第 i 个（null = 最后一个） */
+  listReplace(id: string, idx: unknown, v: unknown): void {
+    const list = this.getList(id);
+    if (idx === null) {
+      if (list.length) list[list.length - 1] = v;
+      return;
+    }
+    const i = Math.round(this.num(idx)) - 1;
+    if (i >= 0 && i < list.length) list[i] = v;
+  }
+
+  /** 删除：all=清空，last=删末尾，any=删第 i 个 */
+  listDelete(id: string, mode: string, idx: unknown): void {
+    const list = this.getList(id);
+    if (mode === 'all') { list.length = 0; return; }
+    if (mode === 'last') { list.pop(); return; }
+    const i = Math.round(this.num(idx)) - 1;
+    if (i >= 0 && i < list.length) list.splice(i, 1);
+  }
+
+  /** 复制列表内容到另一个列表（整体替换，元素引用共享） */
+  listCopy(srcId: string, dstId: string): void {
+    const src = this.getList(srcId);
+    const dst = this.getList(dstId);
+    dst.length = 0;
+    for (const v of src) dst.push(v);
+  }
+
+  /** 取第 i 个（1 基），越界给 0 */
+  listItem(id: string, idx: unknown): unknown {
+    const list = this.getList(id);
+    const i = Math.round(this.num(idx)) - 1;
+    return i >= 0 && i < list.length ? list[i] : 0;
+  }
+
+  /** 首次出现位置（1 基），没有给 0 */
+  listIndexOf(id: string, v: unknown): number {
+    const list = this.getList(id);
+    for (let i = 0; i < list.length; i++) {
+      const x = list[i];
+      if (x === v || this.str(x) === this.str(v)) return i + 1;
+    }
+    return 0;
+  }
+
+  listIsExist(id: string, v: unknown): boolean {
+    return this.listIndexOf(id, v) > 0;
+  }
+
+  // ---- 过程 ----
+  readonly procs = new Map<string, ProcEntry>();
+
+  /** 注册过程（编译版或解释版都由调度器注入） */
+  defineProc(p: ProcEntry): void {
+    this.procs.set(p.id, p);
+  }
+
+  findProc(idOrName: string): ProcEntry | null {
+    const hit = this.procs.get(idOrName);
+    if (hit) return hit;
+    for (const p of this.procs.values()) if (p.name === idOrName) return p;
+    return null;
+  }
+
+  /** 调用过程：返回生成器，调用处用 yield* 委托，递归天然成立 */
+  /** 当前过程调用深度：防止无出口递归把 JS 调用栈打爆，触发后按脚本级错误退出 */
+  procDepth = 0;
+
+  invokeProc(idOrName: string, args: unknown[]): Generator<unknown, unknown, unknown> {
+    const p = this.findProc(idOrName);
+    if (!p || !p.impl) {
+      const missing = p ? `过程「${p.name}」没有可用实现` : `未定义的过程：${idOrName}`;
+      return (function* () { throw new Error(missing); })();
+    }
+    // 深度闸门：超限直接抛，避免无出口递归把 JS 栈打爆。
+    // 计数由过程体自身的 try/finally 维护（编译期已包好，解释期在 makeInterpretedProcedure 里包）。
+    if (this.procDepth >= 800) {
+      const name = p.name;
+      return (function* () { throw new Error(`过程「${name}」递归过深（>800 层），已中止该脚本`); })();
+    }
+    return p.impl(this, this.current, args);
+  }
+
+  /** 同步驱动一次过程调用（解释路径取返回值用）：等待按 0 处理，超过 2000 万步视为失控 */
+  invokeProcSync(idOrName: string, args: unknown[]): unknown {
+    const g = this.invokeProc(idOrName, args);
+    let r = g.next();
+    let steps = 0;
+    while (!r.done) {
+      if (++steps > 20_000_000) throw new Error('过程同步调用步数超限');
+      r = g.next();
+    }
+    return r.value;
+  }
+
+  // ---- 广播 ----
+  /** 广播：返回要启动的脚本所属角色 id 列表，由调度器启动 */
+  broadcast(name: string): RuntimeActor[] {
+    return this.receivers(name);
+  }
+
+  private receivers(name: string): RuntimeActor[] {
+    const out: RuntimeActor[] = [];
+    for (const actor of this.actors.values()) {
+      for (const script of this.scriptsOf(actor)) {
+        if (script.hat === 'self_listen' || script.hat === 'received_broadcast' || script.hat === 'self_listen_with_param') {
+          const msg = script.hatInputs['message'];
+          if (this.str(msg) === name) out.push(actor);
+        }
+      }
+    }
+    return out;
+  }
+
+  scriptsOf(actor: RuntimeActor) {
+    const a = this.project.actorMap.get(actor.parentId ?? actor.id);
+    return a?.scripts ?? [];
+  }
+
+  // ---- 角色 ----
+  setPosition(a: RuntimeActor, x: number, y: number) {
+    a.x = this.num(x);
+    a.y = this.num(y);
+  }
+  changePosition(a: RuntimeActor, dx: number, dy: number) {
+    a.x += this.num(dx);
+    a.y += this.num(dy);
+  }
+  setRotation(a: RuntimeActor, r: number) {
+    a.rotation = this.num(r);
+  }
+  setScale(a: RuntimeActor, s: number) {
+    a.scale = this.num(s);
+  }
+  setVisible(a: RuntimeActor, v: boolean) {
+    a.visible = v;
+  }
+  /** 按角色 id/名字设置显隐（Kitten 3 / 4 的 set_entity_show_hide） */
+  setVisibleByName(name: unknown, on: unknown) {
+    const a = this.findActor(name);
+    if (a) a.visible = this.bool(on);
+  }
+  setStyle(a: RuntimeActor, styleId: string) {
+    a.styleId = styleId;
+  }
+  /** 按序号切造型（K4 set_costume 语义，1 起） */
+  setStyleByIndex(a: RuntimeActor, idx: unknown) {
+    const base = this.project.actorMap.get(a.parentId ?? a.id);
+    const list = base?.styles ?? [];
+    const i = Math.round(this.num(idx)) - 1;
+    const hit = list[i] ?? list[0];
+    if (hit) a.styleId = hit;
+  }
+  /** 到指定角色（按名字）的距离 */
+  distanceToName(target: unknown): number {
+    const a = this.current;
+    const name = this.str(target);
+    if (!a) return 0;
+    for (const o of this.actors.values()) {
+      if (o !== a && o.name === name) return Math.hypot(o.x - a.x, o.y - a.y);
+    }
+    return 0;
+  }
+  /** 当前场景名 */
+  sceneName(): string {
+    return this.scene.name;
+  }
+  /** 当前角色造型名 */
+  currentCostume(): string {
+    const a = this.current;
+    return a ? this.styleOf(a)?.name ?? '' : '';
+  }
+  /** 时间分量（K4 get_time） */
+  timePart(op: unknown): number {
+    const d = new Date();
+    switch (this.str(op)) {
+      case 'year': return d.getFullYear();
+      case 'month': return d.getMonth() + 1;
+      case 'date': return d.getDate();
+      case 'day': return d.getDay();
+      case 'hour': return d.getHours();
+      case 'minute': return d.getMinutes();
+      case 'second': return d.getSeconds();
+      default: return 0;
+    }
+  }
+  styleOf(a: RuntimeActor): Style | undefined {
+    return this.project.styles.get(a.styleId);
+  }
+
+  // ---- 显示 / 特效 / 场景 / HUD / 克隆：KN 常用族（作用对象为当前角色）---- 
+  appear(mode: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const m = this.str(mode);
+    if (/隐藏|hide/i.test(m)) a.visible = false;
+    else if (/显示|show/i.test(m)) a.visible = true;
+    else a.visible = !a.visible;
+  }
+  setEffect(kind: unknown, value: unknown) {
+    const a = this.current;
+    if (!a) return;
+    this.effects.set(`${a.id}:${this.str(kind)}`, this.num(value));
+  }
+  changeEffect(kind: unknown, delta: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const k = `${a.id}:${this.str(kind)}`;
+    this.effects.set(k, (this.effects.get(k) ?? 0) + this.num(delta));
+  }
+  clearEffects() {
+    const a = this.current;
+    if (!a) return;
+    for (const k of [...this.effects.keys()]) if (k.startsWith(`${a.id}:`)) this.effects.delete(k);
+  }
+  /** KN 的“移动到指定位置”是绝对坐标 */
+  moveSpecify(x: unknown, y: unknown) {
+    if (this.current) this.setPosition(this.current, x as number, y as number);
+  }
+  /** 重新开始作品：清线程、重置状态（宿主在帧边界处理） */
+  restart() {
+    this.requestRestart = true;
+  }
+  /** 切换屏幕：记录请求，由调度器在帧边界重建场景，避免脚本中途换掉执行上下文 */
+  switchScreen(ref: unknown) {
+    const key = this.str(ref);
+    const target = this.project.scenes.find((s) => s.id === key || s.name === key);
+    if (target) this.requestedScene = target.id;
+    else this.log(`[场景] 找不到屏幕 ${key}`);
+  }
+  setTimerRunning(on: unknown) {
+    const want = this.bool(on);
+    if (want && !this.timerRunning) this.timerBase = performance.now();
+    if (!want && this.timerRunning) this.timerFrozen = (performance.now() - this.timerBase) / 1000;
+    this.timerRunning = want;
+  }
+  timerValue(): number {
+    return this.timerRunning ? (performance.now() - this.timerBase) / 1000 : this.timerFrozen;
+  }
+  resetTimer() {
+    this.timerBase = performance.now();
+    this.timerFrozen = 0;
+  }
+  showHud(kind: unknown, on: unknown) {
+    const k = this.str(kind);
+    const v = this.bool(on);
+    if (/计时|timer/i.test(k)) this.hudTimer = v;
+    else if (/变量|variable/i.test(k)) this.hudVars = v;
+    else this.log(`[HUD] ${k}=${v}`);
+  }
+  /** 镜像/克隆：复制一份当前角色状态；生成后由调度器启动该角色的「当作为克隆启动」脚本 */
+  mirror(): RuntimeActor | null {
+    const a = this.current;
+    if (!a) return null;
+    if (this.cloneCount(a) >= 300) {
+      this.log(`[克隆] 已达上限 300，忽略`);
+      return null;
+    }
+    this.cloneSeq++;
+    const baseId = a.parentId ?? a.id;
+    const idx = this.cloneCount(a) + 1;
+    const c: RuntimeActor = {
+      ...a,
+      id: `${baseId}__clone${this.cloneSeq}`,
+      isClone: true,
+      parentId: baseId,
+      cloneIndex: idx,
+      locals: new Map(a.locals),
+      visible: true,
+    };
+    this.actors.set(c.id, c);
+    // 克隆体继承本体的特效（官方是复制画刷状态）
+    for (const [k, v] of this.effects) if (k.startsWith(`${a.id}:`)) this.effects.set(`${c.id}:${k.slice(a.id.length + 1)}`, v);
+    this.onClone?.(a, c);
+    return c;
+  }
+  /** 该角色（或其本体）当前存活的克隆数量 */
+  cloneCount(a: RuntimeActor): number {
+    const baseId = a.parentId ?? a.id;
+    let n = 0;
+    for (const x of this.actors.values()) if (x.isClone && x.parentId === baseId) n++;
+    return n;
+  }
+  cloneNum(): number {
+    return this.current ? this.cloneCount(this.current) : 0;
+  }
+  cloneIndexOf(): number {
+    return this.current?.cloneIndex ?? 0;
+  }
+  /** 「渐变显示/隐藏」：按时间把透明度从当前值过渡到目标值，由每帧驱动 */
+  private graduals: { a: RuntimeActor; from: number; to: number; start: number; dur: number }[] = [];
+  appearGradually(mode: unknown, seconds: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const hide = /隐藏|hide/i.test(this.str(mode));
+    const from = this.num(this.effects.get(`${a.id}:1`) ?? 0);
+    const to = hide ? 100 : 0;
+    if (!hide) a.visible = true;
+    this.graduals = this.graduals.filter((g) => g.a !== a);
+    this.graduals.push({ a, from, to, start: performance.now(), dur: Math.max(0.01, this.num(seconds)) });
+  }
+  /** 每帧推进渐变（调度器在 tick 里调用） */
+  updateGraduals() {
+    if (!this.graduals.length) return;
+    const now = performance.now();
+    const keep: typeof this.graduals = [];
+    for (const g of this.graduals) {
+      const p = Math.min(1, (now - g.start) / (g.dur * 1000));
+      this.effects.set(`${g.a.id}:1`, g.from + (g.to - g.from) * p);
+      if (p >= 1) {
+        if (g.to >= 100) g.a.visible = false;
+        else this.effects.set(`${g.a.id}:1`, 0);
+      } else keep.push(g);
+    }
+    this.graduals = keep;
+  }
+  /** 角色特效 → 画布透明度/滤镜（官方特效按 0 颜色 / 1 透明度 / 2 亮度 / 6 灰度 存 0..100） */
+  effectStyle(a: RuntimeActor): { alpha: number; filter: string } {
+    const g = (c: string) => this.num(this.effects.get(`${a.id}:${c}`) ?? 0);
+    const parts: string[] = [];
+    let alpha = 1;
+    const v1 = g('1');
+    if (v1) alpha = Math.max(0, Math.min(1, (100 - Math.min(100, v1)) / 100));
+    const v0 = g('0');
+    if (v0) parts.push(`hue-rotate(${Math.round(((v0 % 360) + 360) % 360)}deg)`);
+    const v2 = g('2');
+    if (v2) parts.push(`brightness(${Math.round(Math.max(0, Math.min(100, v2)))}%)`);
+    const v6 = g('6');
+    if (v6) parts.push(`grayscale(${Math.round(Math.max(0, Math.min(100, v6)))}%)`);
+    return { alpha, filter: parts.join(' ') };
+  }
+  /** 「克隆体属性」：按编号取某个角色的克隆体，读它的 0..6 号特效值（颜色/透明度/亮度/像素化/波纹/畸变/灰度） */
+  cloneProperty(index: unknown, sprite: unknown, attribute: unknown): number {
+    const i = Math.floor(this.num(index));
+    const sp = this.str(sprite);
+    const base = sp === '--self' || sp === '' ? (this.current?.parentId ?? this.current?.id) : sp;
+    const clones = [...this.actors.values()]
+      .filter((x) => x.isClone && x.parentId === base)
+      .sort((a, b) => (a.cloneIndex ?? 0) - (b.cloneIndex ?? 0));
+    const c = clones[i - 1];
+    if (!c) return 0;
+    return this.num(this.effects.get(`${c.id}:${this.str(attribute)}`) ?? 0);
+  }
+  /** 「角色属性」：读指定角色（含克隆）的当前特效值 */
+  actorEffect(sprite: unknown, attribute: unknown): number {
+    const sp = this.str(sprite);
+    const id = sp === '--self' || sp === '' ? this.current?.id : sp;
+    if (!id) return 0;
+    return this.num(this.effects.get(`${id}:${this.str(attribute)}`) ?? 0);
+  }
+  /** 仅编辑器内生效的控件类积木：不执行，但记录，供体检报告标降级 */
+  editorOnly(kind: string) {
+    this.log(`[控件] ${kind} 仅在编辑器内生效`);
+  }
+  /** 删除当前克隆 */
+  disposeClone() {
+    const a = this.current;
+    if (!a || !a.isClone) return;
+    this.actors.delete(a.id);
+    for (const k of [...this.effects.keys()]) if (k.startsWith(`${a.id}:`)) this.effects.delete(k);
+    this.log(`[克隆] 删除 ${a.id}`);
+  }
+  /** 滑行到坐标：当前直接落位并记录，过渡动画待 P3 */
+  glideTo(x: unknown, y: unknown, secs: unknown) {
+    const a = this.current;
+    if (!a) return;
+    a.x = this.num(x);
+    a.y = this.num(y);
+    this.log(`[滑行] ${this.num(secs)}s → (${a.x}, ${a.y})`);
+  }
+  /** 按增减方向改大小 */
+  changeScale(v: unknown, sign: unknown) {
+    const a = this.current;
+    if (!a) return;
+    a.scale += (this.num(sign) < 0 ? -1 : 1) * this.num(v);
+  }
+  /** 面向角色（简化为朝目标转向，待差分校准） */
+  faceTo(target: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const name = this.str(target);
+    for (const other of this.actors.values()) {
+      if (other.name === name) {
+        a.rotation = Math.atan2(other.y - a.y, other.x - a.x) * 180 / Math.PI;
+        return;
+      }
+    }
+  }
+  /** 鼠标是否按下（由宿主指针事件写入） */
+  mouseDown() {
+    return this.pointerDown;
+  }
+  /** 当前按下的键（宿主写入，供 check_key 表达式读取） */
+  readonly keysDown = new Set<string>();
+  keyDown(k: unknown) {
+    return this.keysDown.has(this.str(k).toLowerCase());
+  }
+  /** 两个角色是否接触（按中心距与尺寸粗判，待差分校准） */
+  bumping(a: unknown, b: unknown): boolean {
+    const n1 = this.str(a);
+    const n2 = this.str(b);
+    const one = [...this.actors.values()].find(x => x.name === n1);
+    const two = [...this.actors.values()].find(x => x.name === n2) ?? (n1 === n2 ? one : undefined);
+    if (!one || !two) return false;
+    const d = Math.hypot(one.x - two.x, one.y - two.y);
+    return d <= (Math.abs(one.scale) + Math.abs(two.scale)) * 0.8;
+  }
+  /** 碰到舞台边缘就反弹（简化：越界即反向并贴边） */
+  bounceOffEdge() {
+    const a = this.current;
+    if (!a) return;
+    const halfW = this.project.stage.width / 2;
+    const halfH = this.project.stage.height / 2;
+    if (a.x > halfW) a.x = halfW;
+    else if (a.x < -halfW) a.x = -halfW;
+    if (a.y > halfH) a.y = halfH;
+    else if (a.y < -halfH) a.y = -halfH;
+  }
+  /** 找同名角色（'--self' 指当前角色） */
+  private findActor(name: unknown): RuntimeActor | undefined {
+    const n = this.str(name);
+    if (n === '--self' || n === '' || n === '自己') return this.current ?? undefined;
+    return [...this.actors.values()].find(x => x.name === n || x.id === n);
+  }
+  /** 角色坐标分量（x / y） */
+  coordOfSprite(name: unknown, axis: unknown): number {
+    const a = this.findActor(name);
+    if (!a) return 0;
+    return this.str(axis).toLowerCase() === 'y' ? a.y : a.x;
+  }
+  /** 与指定角色是否接触 */
+  bumpInto(name: unknown): boolean {
+    const one = this.current;
+    const two = this.findActor(name);
+    if (!one || !two || one === two) return false;
+    const d = Math.hypot(one.x - two.x, one.y - two.y);
+    return d <= (Math.abs(one.scale) + Math.abs(two.scale)) * 0.8;
+  }
+  /** 角色当前造型名 */
+  styleNameOf(name: unknown): string {
+    const a = this.findActor(name);
+    return a ? this.styleOf(a)?.name ?? '' : '';
+  }
+  /** 脚本级变量（局部） */
+  scriptVar(name: unknown): unknown {
+    const a = this.current;
+    return a ? a.locals.get(this.str(name)) ?? 0 : 0;
+  }
+  /** 直接朝向角度 */
+  rotateTo(deg: unknown) {
+    const a = this.current;
+    if (!a) return;
+    a.rotation = this.num(deg);
+  }
+
+  /** 按造型 id 切换（Kitten 3 / 4 的 set_costume_by_id） */
+  setStyleById(id: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const sid = this.str(id);
+    if (this.project.styles.has(sid)) a.styleId = sid;
+    else this.log(`[造型] 未知造型 ${sid}`);
+  }
+  /** K3 层级调整：n>0 上移、n<0 下移；±999 视为置顶/置底 */
+  changeLayer(n: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const v = this.num(n);
+    if (Math.abs(v) >= 999) a.layer = v > 0 ? 999 : -999;
+    else a.layer = (a.layer ?? 0) + v;
+    this.log(`[层级] ${a.id} ${v > 0 ? '+' : ''}${Math.round(v)} → ${a.layer}`);
+  }
+  /** 舞台绘制/命中顺序：按图层升序（同层保持场景顺序） */
+  orderedActorIds(): string[] {
+    const ids = this.scene.actorIds;
+    const scored = ids.map((id, i) => ({ id, i, layer: this.actors.get(id)?.layer ?? 0 }));
+    scored.sort((p, q) => (p.layer === q.layer ? p.i - q.i : p.layer - q.layer));
+    return scored.map((s) => s.id);
+  }
+
+  // ---- Kitten 3 兼容层 ----
+  /** K3 属性码读取：1=x 2=y 3=方向角 4=大小百分比 5=造型名（码表按 K3 样本归纳，待官方差分校准） */
+  attrOf(sprite: unknown, code: unknown): number | string {
+    const k = this.str(code);
+    const a = this.findActor(sprite);
+    if (!a) return k === '5' ? '' : 0;
+    if (k === '3') return a.rotation;
+    if (k === '4') return a.scale;
+    if (k === '5') return this.styleOf(a)?.name ?? '';
+    if (k === '2') return a.y;
+    return a.x;
+  }
+  /** K3 边界判定：角色中心是否已越过舞台边缘 */
+  outOfBoundary(): boolean {
+    const a = this.current;
+    if (!a) return false;
+    return Math.abs(a.x) > this.stageWidth() / 2 || Math.abs(a.y) > this.stageHeight() / 2;
+  }
+  /** K3 列表取值：first / last / random / any(按 1 起索引) */
+  listGetValue(listId: unknown, type: unknown, index: unknown): unknown {
+    const arr = this.getList(this.str(listId));
+    if (!arr.length) return 0;
+    const t = this.str(type);
+    if (t === 'first') return arr[0];
+    if (t === 'last') return arr[arr.length - 1];
+    if (t === 'random') return arr[Math.floor(Math.random() * arr.length)];
+    const i = Math.round(this.num(index)) - 1;
+    return arr[Math.max(0, Math.min(arr.length - 1, i))];
+  }
+  /** K3 列表 HUD 显隐 */
+  showHudList(listId: unknown, show: unknown) {
+    const name = this.project.lists.get(this.str(listId))?.name ?? this.str(listId);
+    this.showHud('lists', show);
+    this.log(`[HUD] 列表 ${name} ${this.bool(show) ? '显示' : '隐藏'}`);
+  }
+
+  // ---- 舞台 ----
+  stageWidth(): number {
+    return this.project.stage.width;
+  }
+  stageHeight(): number {
+    return this.project.stage.height;
+  }
+
+  // ---- 画笔/文字 ----
+  stamp(text: string, size: number, align: string) {
+    if (!this.current) return;
+    this.penLines.push({
+      text: this.str(text),
+      x: this.current.x,
+      y: this.current.y,
+      size: this.num(size),
+      align,
+    });
+  }
+  clearDrawing() {
+    this.penLines = [];
+    this.penStrokes = [];
+    this.openStroke.clear();
+    this.clearPenLayer();
+  }
+
+  // ---- 画笔离屏层：轨迹增量画到离屏画布，渲染时一次 drawImage，避免每帧重描全部点 ----
+  penLayer: HTMLCanvasElement | null = null;
+  private penLayerCtx: CanvasRenderingContext2D | null = null;
+  private penLayerDpr = 0;
+  /** 离屏层是否比已有轨迹旧（尺寸变了要重放） */
+  private penLayerStale = false;
+
+  /** 取（必要时重建）离屏画笔层；尺寸或 dpr 变化会按已有轨迹重放 */
+  ensurePenLayer(W: number, H: number, dpr: number): CanvasRenderingContext2D | null {
+    if (typeof document === 'undefined') return null;
+    const pw = Math.round(W * dpr);
+    const ph = Math.round(H * dpr);
+    const ok = this.penLayer && this.penLayerCtx && this.penLayerDpr === dpr
+      && this.penLayer.width === pw && this.penLayer.height === ph && !this.penLayerStale;
+    if (ok) return this.penLayerCtx;
+    if (!this.penLayer || this.penLayer.width !== pw || this.penLayer.height !== ph) {
+      this.penLayer = document.createElement('canvas');
+      this.penLayer.width = pw;
+      this.penLayer.height = ph;
+    }
+    const cx = this.penLayer.getContext('2d');
+    if (!cx) return null;
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cx.lineJoin = 'round';
+    cx.lineCap = 'round';
+    this.penLayerCtx = cx;
+    this.penLayerDpr = dpr;
+    this.penLayerStale = false;
+    cx.clearRect(0, 0, W, H);
+    for (const s of this.penStrokes) this.drawWholeStroke(s, cx, W, H);
+    return cx;
+  }
+
+  private drawWholeStroke(
+    stroke: { color: string; width: number; pts: { x: number; y: number }[] },
+    cx: CanvasRenderingContext2D,
+    W: number,
+    H: number,
+  ): void {
+    if (stroke.pts.length < 2) {
+      if (stroke.pts.length === 1) this.drawDot(cx, stroke, stroke.pts[0], W, H);
+      return;
+    }
+    cx.strokeStyle = stroke.color;
+    cx.lineWidth = stroke.width;
+    cx.beginPath();
+    for (let i = 0; i < stroke.pts.length; i++) {
+      const p = stroke.pts[i];
+      const px = W / 2 + p.x;
+      const py = H / 2 - p.y;
+      if (i === 0) cx.moveTo(px, py);
+      else cx.lineTo(px, py);
+    }
+    cx.stroke();
+  }
+
+  private drawDot(
+    cx: CanvasRenderingContext2D,
+    stroke: { color: string; width: number },
+    p: { x: number; y: number },
+    W: number,
+    H: number,
+  ): void {
+    cx.fillStyle = stroke.color;
+    cx.beginPath();
+    cx.arc(W / 2 + p.x, H / 2 - p.y, Math.max(0.5, stroke.width / 2), 0, Math.PI * 2);
+    cx.fill();
+  }
+
+  /** 新落点增量画线（没有离屏层时只记点，帧渲染时统一重放） */
+  private drawPenPoint(
+    stroke: { color: string; width: number; pts: { x: number; y: number }[] },
+    prev: { x: number; y: number } | null,
+    next: { x: number; y: number },
+  ): void {
+    const cx = this.penLayerCtx;
+    if (!cx) return;
+    const W = this.stageWidth();
+    const H = this.stageHeight();
+    if (!prev) {
+      this.drawDot(cx, stroke, next, W, H);
+      return;
+    }
+    cx.strokeStyle = stroke.color;
+    cx.lineWidth = stroke.width;
+    cx.beginPath();
+    cx.moveTo(W / 2 + prev.x, H / 2 - prev.y);
+    cx.lineTo(W / 2 + next.x, H / 2 - next.y);
+    cx.stroke();
+  }
+
+  private clearPenLayer(): void {
+    const cx = this.penLayerCtx;
+    if (cx) cx.clearRect(0, 0, this.stageWidth(), this.stageHeight());
+  }
+
+  // ---- 文本工具 ----
+  splitText(text: unknown, sep: unknown): string[] {
+    const s = this.str(text);
+    const d = this.str(sep);
+    return d === '' ? Array.from(s) : s.split(d);
+  }
+
+  /** 官方 text_select：1 基，从 from 到 to（缺省到末尾）。单条目缓存：重复截取同一串时免重算 */
+  private selCache: { s: string; a: number; b: number; out: string } | null = null;
+  textSelect(text: unknown, from: unknown, to?: unknown): string {
+    const s = typeof text === 'string' ? text : this.str(text);
+    const a = typeof from === 'number' ? Math.max(1, Math.round(from)) : Math.max(1, Math.round(this.num(from)));
+    const bRaw = to === undefined ? -1 : (typeof to === 'number' ? Math.round(to) : Math.round(this.num(to)));
+    const c = this.selCache;
+    if (c && c.s === s && c.a === a && c.b === bRaw) return c.out;
+    // 官方 VM 跑在 JS 上，按 UTF-16 码元截取（与 String#substring 一致），不是按码点
+    const b = bRaw < 0 ? s.length : Math.min(s.length, bRaw);
+    const out = a <= b ? s.substring(a - 1, b) : '';
+    this.selCache = { s, a, b: bRaw, out };
+    return out;
+  }
+
+  /** 字符计数：官方按 JS `String#length`（UTF-16 码元），单条目缓存 */
+  private lenCache: { s: string; n: number } | null = null;
+  textLength(text: unknown): number {
+    const s = typeof text === 'string' ? text : this.str(text);
+    const c = this.lenCache;
+    if (c && c.s === s) return c.n;
+    const n = s.length;
+    this.lenCache = { s, n };
+    return n;
+  }
+
+  /** 循环变量（traverse_number 的 index 等） */
+  loopVars: Record<string, number> = {};
+  loopGet(name: string): number {
+    return this.loopVars[name] ?? 0;
+  }
+
+  // ---- 画笔（P1 记录轨迹，P3 换 GPU 批渲染）----
+  penStrokes: { color: string; width: number; pts: { x: number; y: number }[] }[] = [];
+  private openStroke = new Map<string, { color: string; width: number; pts: { x: number; y: number }[] }>();
+  private penColor = '#333333';
+  private penWidth = 2;
+
+  setPenColor(c: unknown) { this.penColor = this.str(c) || '#333333'; }
+  setPenSize(s: unknown) { this.penWidth = Math.max(1, Math.min(200, this.num(s))); }
+  penDown() {
+    if (!this.current) return;
+    if (this.openStroke.has(this.current.id)) return;
+    const p = { x: this.current.x, y: this.current.y };
+    const stroke = { color: this.penColor, width: this.penWidth, pts: [p] };
+    this.penStrokes.push(stroke);
+    this.openStroke.set(this.current.id, stroke);
+    this.drawPenPoint(stroke, null, p);
+  }
+  penUp() {
+    if (this.current) this.openStroke.delete(this.current.id);
+  }
+  /** 画笔落下时记录轨迹点（同时增量画到离屏层） */
+  private trackPen() {
+    if (!this.current) return;
+    const s = this.openStroke.get(this.current.id);
+    if (!s) return;
+    const prev = s.pts[s.pts.length - 1] ?? null;
+    const p = { x: this.current.x, y: this.current.y };
+    s.pts.push(p);
+    this.drawPenPoint(s, prev, p);
+  }
+  setX(x: unknown) { if (this.current) { this.current.x = this.num(x); this.trackPen(); } }
+  setY(y: unknown) { if (this.current) { this.current.y = this.num(y); this.trackPen(); } }
+  getX(): number { return this.current ? this.current.x : 0; }
+  getY(): number { return this.current ? this.current.y : 0; }
+  moveTo(x: unknown, y: unknown) {
+    if (!this.current) return;
+    this.current.x = this.num(x);
+    this.current.y = this.num(y);
+    this.trackPen();
+  }
+  /** rotation 0 朝上、顺时针为正 */
+  goForward(steps: unknown) {
+    if (!this.current) return;
+    const rad = (this.current.rotation * Math.PI) / 180;
+    this.current.x += this.num(steps) * Math.sin(rad);
+    this.current.y += this.num(steps) * Math.cos(rad);
+    this.trackPen();
+  }
+  rotateBy(deg: unknown) { if (this.current) this.current.rotation += this.num(deg); }
+
+  prevNextStyle(dir: string) {
+    const a = this.current;
+    if (!a) return;
+    const actor = this.project.actorMap.get(a.parentId ?? a.id);
+    const list = actor?.styles ?? [];
+    if (!list.length) return;
+    const i = list.indexOf(a.styleId);
+    const d = dir === 'prev' ? -1 : 1;
+    a.styleId = list[(i + d + list.length) % list.length];
+  }
+
+  // ---- 对话气泡 ----
+  bubbles = new Map<string, { text: string; until: number; kind: string }>();
+  say(text: unknown, seconds: unknown = 2, kind = 'talk') {
+    if (!this.current) return;
+    this.bubbles.set(this.current.id, {
+      text: this.str(text),
+      until: performance.now() + Math.max(0.2, this.num(seconds)) * 1000,
+      kind,
+    });
+  }
+
+  // ---- 声音（编译层调用；id 可以是音效 id 或名字）----
+  playAudio(id: unknown, volume: unknown = 100, rate: unknown = 1): number {
+    const key = typeof id === 'string' ? id : this.str(id);
+    if (!key) return 0;
+    return this.audio.play(key, this.num(volume) || 100, this.num(rate) || 1);
+  }
+
+  /** 播放并等待：返回需要等待的秒数（0 表示无需等待） */
+  playAudioAndWait(id: unknown, volume: unknown = 100, rate: unknown = 1): number {
+    return this.playAudio(id, volume, rate);
+  }
+
+  stopAudio(id: unknown): void {
+    const key = typeof id === 'string' ? id : this.str(id);
+    if (key) this.audio.stop(key);
+  }
+
+  stopAllAudios(): void {
+    this.audio.stopAll();
+  }
+
+  // ---- 计时 ----
+  now(): number {
+    return performance.now();
+  }  /** 单线程每 tick 的执行预算（毫秒），超预算才让出，避免每块都切上下文 */
+  budgetMs = 4;
+  private tickStart = 0;
+
+  gate(): boolean {
+    return performance.now() - this.tickStart > this.budgetMs;
+  }
+
+  beginTick() {
+    this.tickStart = performance.now();
+  }
+
+  endTick() {
+    this.currentThread = null;
+  }
+
+  // ---- 编译代码调用的工具方法 ----
+  logs: string[] = [];
+
+  log(v: unknown) {
+    const s = this.str(v);
+    this.logs.push(s);
+    if (this.logs.length > 30) this.logs.shift();
+    // eslint-disable-next-line no-console
+    console.log(s);
+  }
+
+  mod(a: number, b: number): number {
+    if (b === 0) return 0;
+    return a % b;
+  }
+
+  random(from: number, to: number): number {
+    const lo = Math.min(from, to);
+    const hi = Math.max(from, to);
+    return lo + Math.floor(Math.random() * (hi - lo + 1));
+  }
+
+  /** 官方比较：等值比较时两边可转数字则按数字，否则按字符串 */
+  compare(a: unknown, b: unknown, op: string): boolean {
+    const numeric = typeof a === 'number' || typeof b === 'number'
+      || (typeof a === 'string' && a.trim() !== '' && Number.isFinite(Number(a)))
+      || (typeof b === 'string' && b.trim() !== '' && Number.isFinite(Number(b)));
+    if (op === '===' || op === '!==') {
+      const eq = numeric ? this.num(a) === this.num(b) : this.str(a) === this.str(b);
+      return op === '===' ? eq : !eq;
+    }
+    const x = numeric ? this.num(a) : this.str(a);
+    const y = numeric ? this.num(b) : this.str(b);
+    switch (op) {
+      case '<': return x < y;
+      case '<=': return x <= y;
+      case '>': return x > y;
+      case '>=': return x >= y;
+      default: return false;
+    }
+  }
+
+  /** 由调度器注入：启动指定广播名的接收脚本 */
+  onDispatch: ((name: string) => void) | null = null;
+  /** 克隆生成时的钩子：调度器据此启动克隆体脚本 */
+  onClone: ((src: RuntimeActor, clone: RuntimeActor) => void) | null = null;
+
+  dispatch(name: string, param?: unknown): void {
+    this.broadcastParam = param ?? 0;
+    this.onDispatch?.(this.str(name));
+  }
+
+  *dispatchAndWait(name: string): Generator<unknown, void, unknown> {
+    this.onDispatch?.(this.str(name));
+    yield 0;
+  }
+
+  nextStyle(a: RuntimeActor | null): void {
+    if (!a) return;
+    const actor = this.project.actorMap.get(a.parentId ?? a.id);
+    const list = actor?.styles ?? [];
+    if (!list.length) return;
+    const i = list.indexOf(a.styleId);
+    a.styleId = list[(i + 1) % list.length];
+  }
+
+  /** 可注入的答案来源：自动化/回放时避免阻塞式 prompt（返回 number 表示选项序号） */
+  askProvider?: (question: string, choices?: string[]) => string | number;
+
+  /** 提问（P1 用阻塞式 prompt，与官方异步弹窗有差异，标记为近似） */
+  ask(question: string): string {
+    if (this.askProvider) {
+      const v = this.askProvider(this.str(question));
+      const a = typeof v === 'number' ? String(v) : v;
+      this.answer = a;
+      return a;
+    }
+    const a = typeof window !== 'undefined' && typeof window.prompt === 'function'
+      ? window.prompt(this.str(question)) ?? ''
+      : '';
+    this.answer = a;
+    return a;
+  }
+
+  /** 选择框（近似：用 prompt 呈现选项） */
+  choiceIndex = 0;
+  askChoices(question: string, choices: string[]): void {
+    if (this.askProvider) {
+      const v = this.askProvider(this.str(question), choices);
+      if (typeof v === 'number') {
+        this.choiceIndex = v >= 1 && v <= choices.length ? v : 0;
+        return;
+      }
+      const found = choices.findIndex((c) => c === v);
+      const n = Number(v);
+      if (Number.isFinite(n) && n >= 1 && n <= choices.length) this.choiceIndex = n;
+      else this.choiceIndex = found >= 0 ? found + 1 : 0;
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.prompt !== 'function') return;
+    const list = choices.map((c, i) => `${i + 1}. ${c}`).join('\n');
+    const input = window.prompt(`${this.str(question)}\n${list}`, '1') ?? '';
+    const n = Number(input);
+    if (Number.isFinite(n) && n >= 1 && n <= choices.length) {
+      this.choiceIndex = n;
+      return;
+    }
+    const found = choices.findIndex((c) => c === input);
+    this.choiceIndex = found >= 0 ? found + 1 : 0;
+  }
+
+  broadcastNameOf(id: string): string {
+    return this.project.broadcasts.get(id)?.name ?? id;
+  }
+}
+
+export type BroadcastMap = Map<string, Broadcast>;

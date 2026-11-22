@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "PickPlayer for PICKCAT",
+  "version": "0.1.0",
+  "description": "在 PICKCAT 作品页用 PickPlayer 播放作品（MIT 开源的高性能积木播放器）",
+  "permissions": ["declarativeNetRequestWithHostAccess"],
+  "host_permissions": [
+    "https://api-creation.codemao.cn/*",
+    "https://creation.bcmcdn.com/*",
+    "https://pickcat.dao3.fun/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [{ "id": "pp_rules", "enabled": true, "path": "rules.json" }]
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://pickcat.dao3.fun/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["player.html", "assets/*"],
+      "matches": ["https://pickcat.dao3.fun/*"]
+    }
+  ],
+  "icons": {}
+}

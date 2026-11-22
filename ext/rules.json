@@ -1,0 +1,31 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        { "header": "Origin", "operation": "set", "value": "https://player.codemao.cn" },
+        { "header": "Referer", "operation": "set", "value": "https://player.codemao.cn/" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||api-creation.codemao.cn/kitten/work/player/load/",
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 2,
+    "action": {
+      "type": "modifyHeaders",
+      "responseHeaders": [
+        { "header": "Access-Control-Allow-Origin", "operation": "set", "value": "https://pickcat.dao3.fun" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||api-creation.codemao.cn/",
+      "resourceTypes": ["xmlhttprequest"]
+    }
+  }
+]
