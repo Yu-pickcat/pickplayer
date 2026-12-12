@@ -30,11 +30,15 @@ export class Scheduler {
   private whenState = new Map<string, boolean>();
   private precompiledProcs: Record<string, (w: World, a: RuntimeActor | null, args: unknown[]) => Generator<unknown, unknown, unknown>> | null = null;
   readonly reports: ScriptReport[] = [];
+  /** 调试用：脚本 id → 生成代码（仅本地开发排查使用） */
+  readonly codes = new Map<string, string>();
   private issues: string[] = [];
   lastError = '';
   lastTap = '';
   launchCount = 0;
   peakThreads = 0;
+  /** 轮转游标：线程多时保证每帧起点不同，避免后段线程饿死 */
+  private tickCursor = 0;
   procCompiled = 0;
   private forceInterpret: boolean;
 
@@ -101,45 +105,84 @@ export class Scheduler {
     for (const actor of this.world.actors.values()) {
       const a = this.project.actorMap.get(actor.id);
       if (!a) continue;
-      for (const script of a.scripts) {
-        if (this.forceInterpret) {
-          this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason: '强制解释模式' });
-          continue;
-        }
-        if (this.precompiled) {
-          const fn = this.precompiled[script.id];
-          if (fn) {
-            this.builders.set(script.id, fn);
-            this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'compiled' });
-          } else {
-            this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason: '未预编译' });
-          }
-          continue;
-        }
-        try {
-          const body = new Compiler(this.project.procedures, this.globalIds(), this.listIds()).compile(script);
-          const fn = new Function(`return function*(w, a) {\n${body.body}\n};`)() as (
-            w: World,
-            a: RuntimeActor,
-          ) => Gen;
+      this.prepareScripts(a.scripts);
+    }
+  }
+
+  /** 场景本身也能挂脚本（K4/K3 的「背景」程序段），必须一起编译，否则整段游戏逻辑不跑 */
+  private prepareSceneScripts(): void {
+    const scene = this.world.project.scenes.find((s) => s.id === this.world.scene.id);
+    if (scene) this.prepareScripts(scene.scripts);
+  }
+
+  private prepareScripts(scripts: Script[]): void {
+    for (const script of scripts) {
+      if (this.builders.has(script.id)) continue;
+      if (this.forceInterpret) {
+        this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason: '强制解释模式' });
+        continue;
+      }
+      if (this.precompiled) {
+        const fn = this.precompiled[script.id];
+        if (fn) {
           this.builders.set(script.id, fn);
           this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'compiled' });
-        } catch (e) {
-          const reason = e instanceof UnsupportedBlock ? e.message : String(e);
-          this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason });
-          this.issues.push(reason);
+        } else {
+          this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason: '未预编译' });
         }
+        continue;
+      }
+      try {
+        const body = new Compiler(this.project.procedures, this.globalIds(), this.listIds()).compile(script);
+        this.codes.set(script.id, body.body);
+        const fn = new Function(`return function*(w, a) {\n${body.body}\n};`)() as (
+          w: World,
+          a: RuntimeActor,
+        ) => Gen;
+        this.builders.set(script.id, fn);
+        this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'compiled' });
+      } catch (e) {
+        const reason = e instanceof UnsupportedBlock ? e.message : String(e);
+        this.reports.push({ scriptId: script.id, hat: script.hat, mode: 'interpreted', reason });
+        this.issues.push(reason);
       }
     }
   }
 
+  /** 场景脚本的执行上下文：不是真角色，不进 actor 列表，只给积木一个 current */
+  private sceneActor(): RuntimeActor {
+    const scene = this.world.scene;
+    return {
+      id: scene.id,
+      name: scene.name,
+      x: 0,
+      y: 0,
+      rotation: 0,
+      scale: 100,
+      visible: false,
+      styleId: scene.currentStyleId,
+      isClone: false,
+      parentId: null,
+      locals: new Map(),
+    };
+  }
+
   start(): void {
+    this.prepareSceneScripts();
     for (const actor of this.world.actors.values()) {
       const a = this.project.actorMap.get(actor.id);
       if (!a) continue;
       for (const script of a.scripts) {
         // 「当作为克隆启动」只对克隆体生效，本体不跑，留给 clone 生成时触发
         if (script.hat === 'on_running_group_activated') this.launch(actor, script);
+      }
+    }
+    // 场景自身的程序段（很多作品把「按键 → 算速度 → 位移」整套逻辑写在背景上）
+    const scene = this.world.project.scenes.find((s) => s.id === this.world.scene.id);
+    if (scene && scene.scripts.length) {
+      const ctx = this.sceneActor();
+      for (const script of scene.scripts) {
+        if (script.hat === 'on_running_group_activated' || script.hat === 'backdrop_on_change') this.launch(ctx, script);
       }
     }
   }
@@ -170,6 +213,30 @@ export class Scheduler {
         if (msg === name) this.launch(actor, script);
       }
     }
+  }
+
+  /** 点击派发：从命中栈里挑第一个真正挂着点击脚本的角色（顶层常是装饰，不能只看最上层） */
+  private hasTapScript(id: string): boolean {
+    const a = this.project.actorMap.get(id);
+    if (!a) return false;
+    return a.scripts.some((s) => s.hat === 'sprite_on_tap' || s.hat === 'start_on_click' || s.hat === 'on_click');
+  }
+
+  /** 这一摞命中里是否有角色挂了点击脚本（给外壳判断要不要找隐藏占位按钮） */
+  hasAnyTap(ids: string[]): boolean {
+    return ids.some((id) => this.hasTapScript(id));
+  }
+
+  tapBest(ids: string[]): void {
+    // 点到的是文字/装饰层时，真正的按钮往往压在下面。整摞命中里凡是挂了点击脚本的都触发，
+    // 只挑最上层那一个会出现「看得见按钮、点了没反应」。
+    let any = false;
+    for (const id of ids) {
+      if (!this.hasTapScript(id)) continue;
+      this.tapActor(id);
+      any = true;
+    }
+    if (!any && ids[0]) this.tapActor(ids[0]);
   }
 
   tapActor(id: string): void {
@@ -281,11 +348,23 @@ export class Scheduler {
     this.pollBump();
     const now = performance.now();
     const alive: Thread[] = [];
-    for (const t of this.threads) {
+    // 公平轮转 + 帧预算：线程多的时候从上次的断点开始跑，
+    // 跑到预算就用本轮结束（没轮到的下一帧再跑），避免一帧被百来条线程拖成几百毫秒
+    const total = this.threads.length;
+    const start = total ? this.tickCursor % total : 0;
+    this.tickCursor = (start + 1) % Math.max(1, total);
+    let ran = 0;
+    for (let i = 0; i < total; i++) {
+      const t = this.threads[(start + i) % total];
       if (now < t.wakeAt) {
         alive.push(t);
         continue;
       }
+      if (ran > 0 && performance.now() - now > 12) {
+        alive.push(t);
+        continue;
+      }
+      ran++;
       this.world.current = t.actor;
       this.world.currentThread = t.gen;
       let r: IteratorResult<unknown, void>;
@@ -309,6 +388,14 @@ export class Scheduler {
 
   get threadCount(): number {
     return this.threads.length;
+  }
+
+  /** 调试：当前存活线程所属脚本帽子与角色名（排查线程卡死） */
+  debugThreads(): string[] {
+    return this.threads.map((t) => {
+      const s = t.script as unknown as { id: string; hat: string };
+      return `${t.actor.name}#${s.hat} wake=${Math.round((t.wakeAt ?? 0) - performance.now())}`;
+    });
   }
 
   get issueList(): string[] {

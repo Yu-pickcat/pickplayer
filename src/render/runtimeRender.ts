@@ -135,12 +135,21 @@ export function renderWorld(
 
 /** 命中测试：屏幕坐标 → 角色 id（取最上层） */
 export function hitTest(world: World, sx: number, sy: number): string | null {
+  return hitTestAll(world, sx, sy)[0] ?? null;
+}
+
+/** 命中测试：返回该点命中的全部角色，按层从上到下
+ *  includeHidden=true 时把「隐藏但占位」的角色也算进来——很多作品用隐藏按钮盖在文字标签上，
+ *  可见层里没有点击脚本时用这个兜底，否则会出现看得见按钮却点不动。 */
+export function hitTestAll(world: World, sx: number, sy: number, includeHidden = false): string[] {
   const W = world.stageWidth();
   const H = world.stageHeight();
+  const out: string[] = [];
   const ids = world.orderedActorIds().reverse();
   for (const id of ids) {
     const a = world.actors.get(id);
-    if (!a || !a.visible) continue;
+    if (!a) continue;
+    if (!a.visible && !includeHidden) continue;
     const style = world.project.styles.get(a.styleId);
     if (!style) continue;
     const img = world.pool.get(style.url);
@@ -150,7 +159,7 @@ export function hitTest(world: World, sx: number, sy: number): string | null {
     const dh = img.naturalHeight * s;
     const cx = W / 2 + a.x;
     const cy = H / 2 - a.y;
-    if (sx >= cx - dw / 2 && sx <= cx + dw / 2 && sy >= cy - dh / 2 && sy <= cy + dh / 2) return id;
+    if (sx >= cx - dw / 2 && sx <= cx + dw / 2 && sy >= cy - dh / 2 && sy <= cy + dh / 2) out.push(id);
   }
-  return null;
+  return out;
 }

@@ -72,6 +72,25 @@ function parseScripts(bd: unknown, issues: Issue[]): Script[] {
     for (const [k, v] of Object.entries(obj(raw['fields']))){
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') fields[k] = String(v);
     }
+    // K4 把下拉/内嵌域块塞在 params 里（如 params.screen = get_sensing_current_scene{scene:<id>}）
+    // 这里把内层场景 id / 内层类型 / 标量下拉统一摊平到 fields，供编译期读取
+    for (const [pk, pv] of Object.entries(obj(raw['params']))) {
+      const p = obj(pv);
+      if (p['params'] || p['type']) {
+        const inner = obj(p['params']);
+        const innerScene = str(inner['scene']);
+        if (innerScene) fields[`__scene_${pk}`] = innerScene;
+        const innerType = str(p['type']);
+        if (innerType) fields[`__type_${pk}`] = innerType;
+        const innerKind = str(p['kind']);
+        if (innerKind) fields[`__kind_${pk}`] = innerKind;
+      } else if (typeof pv === 'string' || typeof pv === 'number' || typeof pv === 'boolean') {
+        // 标量参数（bump 的 sprite1/sprite2、set_rotation 的角度…）在 K4 里放在 params 里，
+        // 既留 __p_ 前缀，也按原名暴露一份：编译期按输入名取不到时要能回退到 fields
+        fields[`__p_${pk}`] = String(pv);
+        fields[pk] = String(pv);
+      }
+    }
     const inputs: Record<string, InputValue> = {};
     const statements: Record<string, Block | null> = {};
     let next: Block | null = null;
@@ -116,10 +135,18 @@ function parseScripts(bd: unknown, issues: Issue[]): Script[] {
 }
 
 function literalOf(b: Block): unknown {
-  if (b.type === 'math_number' || b.type === 'math_number_with_dial') return num(b.fields['NUM'], 0);
-  if (b.type === 'logic_boolean') return b.fields['BOOL'] === 'true';
-  if (b.type === 'broadcast_input') return b.fields['message'] ?? b.fields['TEXT'] ?? '';
-  return b.fields['TEXT'] ?? b.fields['message'] ?? '';
+  const numv = b.fields['NUM'] ?? b.fields['__p_NUM'];
+  const txt = b.fields['TEXT'] ?? b.fields['__p_TEXT'] ?? b.fields['MESSAGE'] ?? b.fields['__p_MESSAGE'];
+  if (b.type === 'math_number' || b.type === 'math_number_with_dial') return num(numv, 0);
+  if (b.type === 'logic_boolean') return (b.fields['BOOL'] ?? b.fields['__p_BOOL']) === 'true';
+  if (b.type === 'broadcast_input') return b.fields['message'] ?? txt ?? '';
+  // controller_shadow / default_value：数值和文本都以 params 标量形式出现，早先这里只认 fields.TEXT，
+  // 结果 self_point_towards 的 -90 / 180 全变成 0，主角朝哪都只转 0 度
+  if (b.type === 'controller_shadow' || b.type === 'default_value') {
+    if (numv !== undefined) return num(numv, 0);
+    if (txt !== undefined) return txt;
+  }
+  return txt ?? '';
 }
 
 /** K4 事件积木 → 统一帽子类型 */
@@ -216,6 +243,14 @@ function litOfDomain(b: Record<string, unknown>): unknown {
     return v;
   };
   if (b['type'] === 'math_number' || b['type'] === 'math_number_with_dial') return num(take('NUM'));
+  // 旋转角度、速度这类常量在 K4 里是 controller_shadow / default_value，值放在 params.NUM，
+  // 早先只读 TEXT，取到 undefined → 全部角度归零，是「角色转了但只朝一个方向」的根因
+  if (b['type'] === 'controller_shadow' || b['type'] === 'default_value') {
+    const n = take('NUM');
+    if (n !== undefined && n !== null && n !== '') return num(n);
+    const t = take('TEXT');
+    return t === undefined || t === null ? '' : t;
+  }
   if (b['type'] === 'logic_boolean') return String(take('BOOL')) === 'true';
   if (b['type'] === 'broadcast_input') return String(take('MESSAGE') ?? '');
   const text = take('TEXT');
@@ -310,12 +345,13 @@ function parseDomain(raw: unknown, issues: Issue[], depth = 0, k3 = false): Bloc
     if (v && typeof v === 'object' && str(obj(v)['type'])) {
       const child = parseDomain(v, issues, depth + 1, k3);
       if (!child) continue;
+      // params 里的带类型子块一律是「表达式输入槽」。
+      // 注意：布尔报告器（logic_operation / mouse_down 等）的 output_type 也是 0，
+      // 不能再按 output_type 判语句，否则条件会被丢掉 → 编译成常量 false。
       if (DOMAIN_LITERALS.has(str(obj(v)['type']))) {
         inputs[k] = { kind: 'literal', value: litOfDomain(obj(v)) };
-      } else if (num(obj(v)['output_type']) > 0) {
-        inputs[k] = { kind: 'block', block: child };
       } else {
-        statements[k] = child;
+        inputs[k] = { kind: 'block', block: child };
       }
     } else {
       fields[k] = String(v);
@@ -324,8 +360,17 @@ function parseDomain(raw: unknown, issues: Issue[], depth = 0, k3 = false): Bloc
 
   const branches = arr(b['child_block']);
   const multi = branches.length > 0 && Array.isArray(branches[0]);
+  const condLen = arr(b['conditions']).length;
+  const trailingEmpty = branches.length === condLen + 1 && !branches[condLen];
   if (multi) {
     branches.forEach((seg, i) => { statements[`DO${i}`] = chainOf(arr(seg), issues, depth + 1, k3); });
+  } else if (branches.length && condLen > 0 && (branches.length === condLen || trailingEmpty)) {
+    // K4 多分支「如果/否则如果」：child_block 与 conditions 一一对应，每格是单个积木（内部自带 next 链）。
+    // 只有「格数恰好等于条件数」才这样拆；单条件长语句体的情形格数会多于 1，走下面的整链分支。
+    for (let i = 0; i < condLen; i += 1) {
+      const one = branches[i];
+      statements[`DO${i}`] = one ? parseDomain(one, issues, depth + 1, k3) : null;
+    }
   } else if (branches.length) {
     statements['DO'] = chainOf(branches, issues, depth + 1, k3);
   }

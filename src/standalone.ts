@@ -40,16 +40,40 @@ async function boot() {
   const interp = scheduler.reports.filter((r) => r.mode === 'interpreted').length;
   say(`${p.name} · 脚本 ${compiled} 编译 / ${interp} 解释 · 素材缺失 ${missing}`);
 
-  canvas.addEventListener('pointerdown', (e) => {
+  const toStage = (e: PointerEvent) => {
     const rect = canvas.getBoundingClientRect();
     const sx = ((e.clientX - rect.left) / rect.width) * world.stageWidth();
     const sy = ((e.clientY - rect.top) / rect.height) * world.stageHeight();
+    world.pointerX = sx;
+    world.pointerY = sy;
+    return { sx, sy };
+  };
+  canvas.addEventListener('pointerdown', (e) => {
+    world.pointerDown = true;
+    const { sx, sy } = toStage(e);
     const id = hitTest(world, sx, sy);
     if (id) scheduler.tapActor(id);
   });
+  canvas.addEventListener('pointermove', (e) => {
+    toStage(e);
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    world.pointerDown = false;
+    toStage(e);
+  });
+  canvas.addEventListener('pointerleave', (e) => {
+    world.pointerDown = false;
+    toStage(e);
+  });
+  const keyName = (e: KeyboardEvent) => (e.key.length === 1 ? e.key.toLowerCase() : e.key);
   window.addEventListener('keydown', (e) => {
-    const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+    const key = keyName(e);
+    world.keysDown.add(key.toLowerCase());
+    if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key.toLowerCase())) e.preventDefault();
     scheduler.key(key);
+  });
+  window.addEventListener('keyup', (e) => {
+    world.keysDown.delete(keyName(e).toLowerCase());
   });
 
   let last = performance.now();

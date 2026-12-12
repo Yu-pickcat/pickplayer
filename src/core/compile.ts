@@ -27,6 +27,20 @@ const num = (expr: string) => `w.num(${expr})`;
 const str = (expr: string) => `w.str(${expr})`;
 const bool = (expr: string) => `w.bool(${expr})`;
 
+/** 取「场景」类积木里指向的场景 id：K4 域块把下拉值放在 params.scene / params.screen */
+function sceneIdOf(b: { fields: Record<string, string> }): string {
+  return (
+    b.fields['scene'] ??
+    b.fields['screen'] ??
+    b.fields['SCENE'] ??
+    b.fields['__p_scene'] ??
+    b.fields['__p_screen'] ??
+    b.fields['__scene_screen'] ??
+    b.fields['__scene_scene'] ??
+    ''
+  );
+}
+
 const BIN_OPS: Record<string, string> = {
   ADD: '+', SUB: '-', MUL: '*', DIV: '/', MOD: '%',
   SUBTRACT: '-', MULTIPLY: '*', DIVIDE: '/',
@@ -45,6 +59,21 @@ const NUMERIC_TYPES = new Set([
 const BOOLEAN_TYPES = new Set([
   'logic_boolean', 'logic_compare', 'logic_operation', 'logic_negate', 'list_is_exist',
 ]);
+
+/** 取输入槽：兼容 K4 域块的大小写/别名差异 */
+function pickInput(b: { inputs: Record<string, InputValue>; fields?: Record<string, string> }, input: string): InputValue | undefined {
+  if (b.inputs[input]) return b.inputs[input];
+  const up = input.toUpperCase();
+  const low = input.toLowerCase();
+  const hit = b.inputs[up] ?? b.inputs[low];
+  if (hit) return hit;
+  // K4 有些参数是标量（bump 的 sprite1/sprite2 就是角色 id 字符串），解析时落到 fields 里，
+  // 这里补一层回退，否则「碰到 X」编译成 bumping("","")，碰撞永远为假
+  const f = b.fields ?? {};
+  const raw = f[input] ?? f[up] ?? f[low];
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  return { kind: 'literal', value: /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw };
+}
 
 export class Compiler {
   private used = new Set<string>();
@@ -119,10 +148,11 @@ export class Compiler {
         return;
       }
       case 'repeat_forever': {
-        // 每 256 轮才取一次时间：performance.now() 在紧密循环里是主要开销之一
-        out.push('for (let __c = 0;; __c++) {');
+        // 一帧一轮：官方播放器里「重复执行」是每帧跑一次，
+        // 早先每 256 轮才 yield，游戏里的 y += 速度 被放大 256 倍，角色直接飞出舞台（几百万坐标）
+        out.push('for (;;) {');
         this.emitChain(b.statements['DO'] ?? null, out);
-        out.push('  if ((__c & 255) === 255 && w.gate()) yield;');
+        out.push('  yield;');
         out.push('}');
         return;
       }
@@ -230,8 +260,10 @@ export class Compiler {
       }
       // ---- K4 常用控制/显示积木 ----
       case 'wait_until': {
-        const cond = this.bIn(b.inputs['condition'] ?? b.inputs['CONDITION'], false);
-        out.push(`while (!(${cond})) { if (w.gate()) yield; }`);
+        const cond = this.bIn(pickInput(b, 'condition') ?? b.inputs['CONDITION'], false);
+        // 每帧只检查一次：yield 立刻让出，由调度器下一帧继续。
+        // 原来的「忙等到时间片用完」在百线程作品里会把一帧拖到几百毫秒。
+        out.push(`while (!(${cond})) { yield; }`);
         return;
       }
       case 'self_disappear':
@@ -549,10 +581,11 @@ export class Compiler {
       }
       case 'repeat_forever_until': {
         const cond = this.bIn(b.inputs['condition'], false);
-        out.push('for (let __c = 0;; __c++) {');
+        out.push('for (;;) {');
         out.push(`  if (${cond}) break;`);
-        out.push('  if ((__c & 255) === 255 && w.gate()) yield;');
         this.emitChain(b.statements['DO'] ?? null, out);
+        // 同样是每帧一轮，避免位移/计时被放大
+        out.push('  yield;');
         out.push('}');
         return;
       }
@@ -678,7 +711,10 @@ export class Compiler {
   }
 
   private emitIf(b: Block, out: string[]): void {
-    const condKeys = Object.keys(b.inputs).filter((k) => k.startsWith('IF')).sort();
+    // IF0..IF12 必须按数字序，默认字典序会把 IF10 排到 IF2 前面，分支就错位了
+    const condKeys = Object.keys(b.inputs)
+      .filter((k) => k.startsWith('IF'))
+      .sort((x, y) => Number(x.slice(2)) - Number(y.slice(2)));
     const elseBody = b.statements['ELSE'] ?? null;
     if (condKeys.length === 0) {
       if (elseBody) this.emitChain(elseBody, out);
@@ -687,7 +723,8 @@ export class Compiler {
     condKeys.forEach((ck, i) => {
       const cond = this.bIn(b.inputs[ck]);
       out.push(`${i === 0 ? 'if' : 'else if'} (${cond}) {`);
-      this.emitChain(b.statements[`DO${i}`] ?? null, out);
+      // K4 单分支时语句体挂在 statements.DO，多分支才是 DO0/DO1…
+      this.emitChain(b.statements[`DO${i}`] ?? (i === 0 ? b.statements['DO'] ?? null : null), out);
       out.push('}');
     });
     if (elseBody) {
@@ -717,7 +754,9 @@ export class Compiler {
   }
 
   private exprOf(b: Block, input: string, fallback: unknown): string {
-    return this.inputExpr(b.inputs[input], fallback);
+    // K4 域块的槽位键名大小写不统一（VALUE / value / TEXT / text），逐个别名都试一遍
+    const v = pickInput(b, input);
+    return this.inputExpr(v, fallback);
   }
 
   /** 输入是否必为数字 */
@@ -880,7 +919,12 @@ export class Compiler {
       // ---- K4 4.11 线上作品的别名积木 ----
       case 'mouse_down':
         return 'w.mouseDown()';
+      case 'mouse_click':
+        // 「鼠标点击了 <角色>」：参数 actor 为空/__self 表示当前角色
+        return `w.clickedOn(${strLit(b.fields['__p_actor'] ?? b.fields['actor'] ?? '')})`;
       case 'get_3':
+        // 「获取 <角色> 的 <属性>」：摇杆类作品靠它读指针相对底盘的位移，返回 0 会让整套操作失灵
+        return `w.actorProp(${strLit(b.fields['sprite'] ?? b.fields['SPRITE'] ?? '')}, ${strLit(b.fields['attribute'] ?? b.fields['ATTRIBUTE'] ?? '0')})`;
       case 'cloud_variables_get':
       case 'cloud_lists_length':
       case 'cloud_lists_get_value':
@@ -906,7 +950,8 @@ export class Compiler {
       case 'connected_users_get':
         return '0';
       case 'get_current_scene':
-        return 'w.sceneName()';
+        // 参数位上的「场景」取值器：返回该场景 id 字符串（供 switch_to_screen 使用）
+        return strLit(sceneIdOf(b));
       case 'get_current_costume':
         return 'w.currentCostume()';
       case 'get_time':
@@ -930,9 +975,14 @@ export class Compiler {
         return `Math.abs(${v})`;
       }
       case 'check_key':
-        return `w.keyDown(${this.exprOf(b, 'key', '')})`;
-      case 'check_screen':
-        return `w.sceneName() === ${this.exprOf(b, 'screen', '')}`;
+        // 键名/键码可能挂在输入槽，也可能直接挂在字段上（"65" 这种键码）
+        return `w.keyDown(${this.exprOf(b, 'key', b.fields['key'] ?? b.fields['KEY'] ?? b.fields['__p_key'] ?? '')})`;
+      case 'check_screen': {
+        // 「屏幕是 X」判断 + is_stay 决定是否取反（"false" = 不是 X）
+        const cond = this.exprOf(b, 'screen', 'true');
+        const stay = (b.fields['is_stay'] ?? b.fields['__p_is_stay'] ?? 'true') !== 'false';
+        return stay ? `(${cond})` : `(!(${cond}))`;
+      }
       case 'check_sence':
         return `w.sceneName() === ${this.exprOf(b, 'scene', b.fields['SCENE'] ?? '')}`;
       case 'check_running_device':
@@ -954,7 +1004,8 @@ export class Compiler {
       case 'ai_chat_answer':
         return '""';
       case 'get_sensing_current_scene':
-        return 'w.sceneName()';
+        // 布尔判断器：当前屏幕是否等于指定场景 id
+        return `w.sceneIdIs(${strLit(sceneIdOf(b))})`;
       case 'bump':
         return `w.bumping(${this.exprOf(b, 'sprite1', '')}, ${this.exprOf(b, 'sprite2', '')})`;
       case 'math_number_property':

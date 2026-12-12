@@ -5,6 +5,26 @@ import type { Actor, Broadcast, Project, Scene, Style } from '../core/model';
 import type { AssetPool } from '../render/stage2d';
 import { AudioBank } from './audio';
 
+/** 键码 ↔ DOM key：作品里按键积木存的是键码（65 = A / 37 = ← / 32 = 空格） */
+const CODE_TO_KEY: Record<number, string> = {
+  8: 'backspace', 9: 'tab', 13: 'enter', 16: 'shift', 17: 'control', 18: 'alt', 27: 'escape', 32: ' ',
+  37: 'arrowleft', 38: 'arrowup', 39: 'arrowright', 40: 'arrowdown', 46: 'delete',
+};
+export function codeToKey(code: number): string {
+  if (CODE_TO_KEY[code]) return CODE_TO_KEY[code];
+  if (code >= 48 && code <= 57) return String.fromCharCode(code);
+  if (code >= 65 && code <= 90) return String.fromCharCode(code).toLowerCase();
+  return String(code);
+}
+export function keyToCode(key: string): number {
+  for (const [code, k] of Object.entries(CODE_TO_KEY)) if (k === key) return Number(code);
+  if (key.length === 1) {
+    const c = key.toUpperCase().charCodeAt(0);
+    if (c >= 48 && c <= 90) return c;
+  }
+  return 0;
+}
+
 export interface RuntimeActor {
   id: string;
   name: string;
@@ -386,6 +406,60 @@ export class World {
   sceneName(): string {
     return this.scene.name;
   }
+  /** 当前屏幕是否为指定场景（按 id 比对，供「屏幕是 X」类判断积木使用） */
+  sceneIdIs(id: string): boolean {
+    if (!id) return false;
+    if (this.scene.id === id) return true;
+    const want = this.project.scenes.find((s) => s.id === id);
+    return !!want && want.name === this.scene.name;
+  }
+  /** 当前屏幕 id（按名字反查，渲染态只保留 scene 对象） */
+  sceneId(): string {
+    return this.scene.id;
+  }
+  /** 最近被点中的角色（id → 时间戳），供「鼠标点击了 XX」积木判断 */
+  readonly clickedAt = new Map<string, number>();
+  markClicked(actorId: string) {
+    if (actorId) this.clickedAt.set(actorId, performance.now());
+  }
+  /** 「鼠标点击了 <角色>」：该角色在最近 200ms 内被点中 */
+  clickedOn(ref: unknown): boolean {
+    const key = this.str(ref).trim();
+    const selfish = !key || key === '__self' || key === 'self' || key === '自己' || key === 'this';
+    if (selfish) {
+      const a = this.current;
+      if (!a) return false;
+      const ts = this.clickedAt.get(a.id);
+      return ts !== undefined && performance.now() - ts < 200;
+    }
+    for (const a of this.actors.values()) {
+      if (a.name !== key && a.id !== key && a.id.startsWith(key)) continue;
+      const ts = this.clickedAt.get(a.id);
+      if (ts !== undefined && performance.now() - ts < 200) return true;
+    }
+    return false;
+  }
+  /** 「鼠标按下」：任意位置按住 */
+  mouseHeld(): boolean {
+    return this.pointerDown;
+  }
+  /** 物理按下标记：为 false 时 pointerDown 仍保持一小段，保证单击能被至少一帧看到 */
+  pointerPhysicallyDown = false;
+  pointerDownAt = 0;
+  /** 每帧调用：松手后让 pointerDown 再保持 150ms，避免「点一下就没了」 */
+  refreshPointer() {
+    if (this.pointerPhysicallyDown) return;
+    if (this.pointerDown && performance.now() - this.pointerDownAt > 150) this.pointerDown = false;
+  }
+  /** 记录一次点击（供按住判断与「点击了某角色」使用） */
+  pressPointer() {
+    this.pointerPhysicallyDown = true;
+    this.pointerDown = true;
+    this.pointerDownAt = performance.now();
+  }
+  releasePointer() {
+    this.pointerPhysicallyDown = false;
+  }
   /** 当前角色造型名 */
   currentCostume(): string {
     const a = this.current;
@@ -614,17 +688,60 @@ export class World {
   /** 当前按下的键（宿主写入，供 check_key 表达式读取） */
   readonly keysDown = new Set<string>();
   keyDown(k: unknown) {
-    return this.keysDown.has(this.str(k).toLowerCase());
+    const raw = this.str(k).trim();
+    if (!raw) return false;
+    // 作品里存键码（"65" = A、"37" = ←），用户按下的是 DOM key，两边都要能对上
+    const norm = /^\d+$/.test(raw) ? codeToKey(Number(raw)) : raw.toLowerCase();
+    if (this.keysDown.has(norm)) return true;
+    return this.keysDown.has(/^\d+$/.test(raw) ? raw : String(keyToCode(norm)));
   }
   /** 两个角色是否接触（按中心距与尺寸粗判，待差分校准） */
+  /** 「<角色1> 碰到 <角色2>?」：参数可能是角色 id、角色名、__self、__mouse */
   bumping(a: unknown, b: unknown): boolean {
-    const n1 = this.str(a);
-    const n2 = this.str(b);
-    const one = [...this.actors.values()].find(x => x.name === n1);
-    const two = [...this.actors.values()].find(x => x.name === n2) ?? (n1 === n2 ? one : undefined);
-    if (!one || !two) return false;
+    const one = this.resolveActor(a) ?? this.current;
+    if (!one) return false;
+    // 「碰到舞台边缘」：不用找角色，直接判越界
+    if (this.str(b) === '__edge') {
+      const halfW = this.stageWidth() / 2, halfH = this.stageHeight() / 2;
+      return Math.abs(one.x) >= halfW || Math.abs(one.y) >= halfH;
+    }
+    // 「碰到鼠标」：用指针在舞台坐标系的位置造一个点
+    if (this.str(b) === '__mouse' || this.str(a) === '__mouse') {
+      const other = this.str(b) === '__mouse' ? one : this.resolveActor(b);
+      if (!other) return false;
+      const mx = this.pointerX, my = this.pointerY;
+      const r = (Math.abs(other.scale) / 100) * 20;
+      return Math.hypot(other.x - mx, other.y - my) <= r;
+    }
+    const two = this.resolveActor(b);
+    if (!two) return false;
+    if (one.id === two.id) return false;
+    const box = (x: RuntimeActor) => {
+      const style = this.styleOf(x);
+      const img = style ? this.pool.get(style.url) : null;
+      const s = Math.abs(x.scale) / 100;
+      const w = ((img?.naturalWidth || 60) * s) || 40;
+      const h = ((img?.naturalHeight || 60) * s) || 40;
+      return { l: x.x - w / 2, r: x.x + w / 2, t: x.y + h / 2, b: x.y - h / 2 };
+    };
+    const p = box(one);
+    const q = box(two);
+    const hit = p.l <= q.r && p.r >= q.l && p.t >= q.b && p.b <= q.t;
+    if (hit) return true;
     const d = Math.hypot(one.x - two.x, one.y - two.y);
     return d <= (Math.abs(one.scale) + Math.abs(two.scale)) * 0.8;
+  }
+
+  /** 把积木里的角色引用解析成运行期角色：id / 克隆父 id / 角色名 / __self / __mouse */
+  resolveActor(ref: unknown): RuntimeActor | null {
+    const key = this.str(ref);
+    if (!key) return null;
+    if (key === '__self' || key === 'self') return this.current;
+    const byId = this.actors.get(key);
+    if (byId) return byId;
+    const clone = [...this.actors.values()].find((x) => x.parentId === key);
+    if (clone) return clone;
+    return [...this.actors.values()].find((x) => x.name === key) ?? null;
   }
   /** 碰到舞台边缘就反弹（简化：越界即反向并贴边） */
   bounceOffEdge() {
@@ -930,6 +1047,41 @@ export class World {
   setY(y: unknown) { if (this.current) { this.current.y = this.num(y); this.trackPen(); } }
   getX(): number { return this.current ? this.current.x : 0; }
   getY(): number { return this.current ? this.current.y : 0; }
+  /** 「获取 <角色> 的 <属性>」：按官方 4.11.20 编辑器观测的菜单编号
+   *  0=X坐标 1=Y坐标 2=造型编号 4=造型名称（其余为外观/特效/角色变量组）
+   *  sprite 为空 / __self 都指当前角色；找不到角色返回 0，别抛异常 */
+  actorProp(sprite: unknown, attr: unknown): number | string {
+    const key = this.str(sprite);
+    let target: RuntimeActor | null = this.current ?? null;
+    if (key && key !== '__self' && key !== 'self') {
+      // 精确 id 或它的克隆体；前缀模糊匹配会命中同名不同 id 的角色，读出离谱坐标
+      target =
+        this.actors.get(key) ??
+        [...this.actors.values()].find((a) => a.parentId === key) ??
+        null;
+    }
+    if (!target) return 0;
+    switch (Number(attr) | 0) {
+      case 1: return target.y;
+      case 2: return this.costumeIndexOf(target);
+      case 4: return this.costumeNameOf(target);
+      default: return target.x;
+    }
+  }
+
+  /** 角色当前造型编号（1 起） */
+  costumeIndexOf(a: RuntimeActor): number {
+    const actor = this.project.actorMap.get(a.parentId ?? a.id);
+    if (!actor) return 1;
+    const idx = actor.styles.indexOf(a.styleId);
+    return idx >= 0 ? idx + 1 : 1;
+  }
+
+  /** 角色当前造型名 */
+  costumeNameOf(a: RuntimeActor): string {
+    const style = this.project.styles.get(a.styleId);
+    return style?.name ?? '';
+  }
   moveTo(x: unknown, y: unknown) {
     if (!this.current) return;
     this.current.x = this.num(x);

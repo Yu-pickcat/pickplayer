@@ -54,6 +54,17 @@ const server = http.createServer(async (req, res) => {
     return relay(res, target, { Accept: 'application/json' });
   }
 
+  // 本地样本目录（?sample=/works/xxx.json 用），只读托管，方便批量自测
+  if (p.startsWith('/works/')) {
+    const f = path.join('works', p.slice('/works/'.length));
+    if (fs.existsSync(f) && fs.statSync(f).isFile()) {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      return fs.createReadStream(f).pipe(res);
+    }
+    res.writeHead(404);
+    return res.end('not found');
+  }
+
   // 静态文件（默认 index.html）
   let file = path.join(ROOT, p === '/' ? 'index.html' : p.replace(/^\/+/, ''));
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(ROOT, 'index.html');

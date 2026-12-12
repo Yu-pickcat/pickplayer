@@ -1,7 +1,7 @@
 import { parseBcmkn, currentSceneOf, sniff } from './formats/bcmkn';
 import { parseK4 } from './formats/k4';
 import { AssetPool, collectAssetUrls, fitCanvas } from './render/stage2d';
-import { renderWorld, hitTest } from './render/runtimeRender';
+import { renderWorld, hitTest, hitTestAll } from './render/runtimeRender';
 import { World } from './runtime/world';
 import { Scheduler } from './runtime/scheduler';
 import { auditProject, auditHtml } from './core/audit';
@@ -17,6 +17,8 @@ const auditEl = document.querySelector<HTMLElement>('#audit')!;
 const pool = new AssetPool();
 let world: World | null = null;
 let scheduler: Scheduler | null = null;
+/** 舞台尺寸跟随容器变化（面板展开/收起时重新适配画布） */
+let refitObserver: ResizeObserver | null = null;
 let raf = 0;
 let frames = 0;
 let fps = 0;
@@ -62,6 +64,15 @@ async function startKn(p: Project, sceneId?: string, carry?: { vars: Record<stri
   const scene = (sceneId && p.scenes.find((s) => s.id === sceneId || s.name === sceneId)) || currentSceneOf(p);
   const dpr = fitCanvas(canvas, p);
 
+  // 体检报告/日志面板展开后会压缩舞台区域：跟随尺寸变化重新适配，
+  // 否则 canvas 会溢出到底部面板下面，用户点舞台下半部分实际点到面板上
+  if (refitObserver) refitObserver.disconnect();
+  refitObserver = new ResizeObserver(() => {
+    if (!world) return;
+    try { fitCanvas(canvas, p); } catch { /* 忽略瞬时尺寸异常 */ }
+  });
+  if (canvas.parentElement) refitObserver.observe(canvas.parentElement);
+
   world = new World(p, scene, pool, ctx);
   // 场景切换时沿用全局变量与列表（官方切屏幕不重置全局数据）
   if (carry) {
@@ -97,6 +108,7 @@ async function startKn(p: Project, sceneId?: string, carry?: { vars: Record<stri
       return;
     }
     scheduler.tick();
+    world.refreshPointer();
     const stats = renderWorld(ctx, world, dpr);
     frames++;
     const now = performance.now();
@@ -127,7 +139,7 @@ async function startKn(p: Project, sceneId?: string, carry?: { vars: Record<stri
   };
   raf = requestAnimationFrame(tick);
   say(`运行中 · ${p.name}`);
-  (globalThis as unknown as Record<string, unknown>).__pp = { world, scheduler, hitTest };
+  (globalThis as unknown as Record<string, unknown>).__pp = { world, scheduler, hitTest, hitTestAll };
 }
 
 async function loadJson(json: unknown, filename: string) {
@@ -158,20 +170,50 @@ async function loadFile(file: File) {
 }
 
 // 点击舞台 → 命中角色 → 触发点击脚本；拖动超过阈值 → 触发「当滑动」脚本
-let pressAt: { x: number; y: number; t: number; id: string | null } | null = null;
+let pressAt: { x: number; y: number; t: number; id: string | null; hits: string[] } | null = null;
 
-canvas.addEventListener('pointerdown', (e) => {
-  if (!world) return;
+/** 指针坐标换算到舞台坐标系，并写入 world（供「鼠标按下」「鼠标 x/y」积木读取） */
+function syncPointer(e: PointerEvent, down?: boolean) {
+  if (!world) return null;
   const rect = canvas.getBoundingClientRect();
   const sx = ((e.clientX - rect.left) / rect.width) * world.stageWidth();
   const sy = ((e.clientY - rect.top) / rect.height) * world.stageHeight();
-  const id = hitTest(world, sx, sy);
-  pressAt = { x: e.clientX, y: e.clientY, t: performance.now(), id };
-  say(`点击 (${Math.round(sx)},${Math.round(sy)}) 命中 ${id ? world.actors.get(id)?.name ?? id : '无'}`);
+  world.pointerX = sx;
+  world.pointerY = sy;
+  if (down === undefined) return { sx, sy };
+  if (down) world.pressPointer();
+  else world.releasePointer();
+  return { sx, sy };
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (!world) return;
+  const p = syncPointer(e, true);
+  if (!p) return;
+  canvas.setPointerCapture?.(e.pointerId);
+  const hits = hitTestAll(world, p.sx, p.sy);
+  const id = hits[0] ?? null;
+  // 记录本帧被点中的角色（供「鼠标点击了 XX」判断积木使用）
+  for (const h of hits) world.markClicked(h);
+  if (id) world.markClicked(id);
+  pressAt = { x: e.clientX, y: e.clientY, t: performance.now(), id, hits };
+  say(`点击 (${Math.round(p.sx)},${Math.round(p.sy)}) 命中 ${id ? world.actors.get(id)?.name ?? id : '无'}`);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  syncPointer(e);
+});
+canvas.addEventListener('pointerleave', (e) => {
+  syncPointer(e, false);
+});
+window.addEventListener('blur', () => {
+  if (world) world.releasePointer();
 });
 
 canvas.addEventListener('pointerup', (e) => {
-  if (!world || !pressAt) return;
+  if (!world) return;
+  syncPointer(e, false);
+  if (!pressAt) return;
   const dx = e.clientX - pressAt.x;
   const dy = e.clientY - pressAt.y;
   const dist = Math.hypot(dx, dy);
@@ -182,16 +224,41 @@ canvas.addEventListener('pointerup', (e) => {
     scheduler?.swipe(dir);
     return;
   }
-  const id = pressAt.id;
+  const hits = pressAt.hits;
   pressAt = null;
-  if (id) scheduler?.tapActor(id);
+  if (hits.length) scheduler?.tapBest(hits);
+  // 可见层里一个点击脚本都没有时，退回「隐藏占位按钮」再找一遍
+  const hasTap = scheduler?.hasAnyTap(hits) ?? false;
+  if (!hasTap) {
+    const p = syncPointer(e);
+    if (p) {
+      const deep = hitTestAll(world, p.sx, p.sy, true).filter((id) => !hits.includes(id));
+      if (deep.length) scheduler?.tapBest(deep);
+    }
+  }
 });
 
-// 键盘事件 → on_keydown
+// 键盘事件 → 维护按下集合（供「按下某键」积木）+ 触发「当按下某键」
+const keyName = (e: KeyboardEvent) => {
+  const k = e.key;
+  if (k.length === 1) return k.toLowerCase();
+  return k;
+};
 window.addEventListener('keydown', (e) => {
-  if (!scheduler) return;
-  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (!scheduler || !world) return;
+  const key = keyName(e);
+  world.keysDown.add(key.toLowerCase());
+  if (e.keyCode) world.keysDown.add(String(e.keyCode));
+  if (e.code) world.keysDown.add(e.code.toLowerCase());
+  // 方向键/空格默认会滚动页面，游戏内需要吃掉
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key.toLowerCase())) e.preventDefault();
   scheduler.key(key);
+});
+window.addEventListener('keyup', (e) => {
+  if (!world) return;
+  world.keysDown.delete(keyName(e).toLowerCase());
+  if (e.keyCode) world.keysDown.delete(String(e.keyCode));
+  if (e.code) world.keysDown.delete(e.code.toLowerCase());
 });
 
 window.addEventListener('dragover', (e) => {

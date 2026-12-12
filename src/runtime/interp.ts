@@ -156,13 +156,32 @@ function evalExpr(w: World, b: Block, ctx: Ctx): unknown {
     }
     case 'random_num':
       return w.random(w.num(evalInput(w, b, 'from', ctx)), w.num(evalInput(w, b, 'to', ctx)));
+    // 输入类传感：解释路径必须和编译路径同语义，否则按了键、点了屏都判成 false
+    case 'check_key':
+      return w.keyDown(evalInput(w, b, 'key', ctx) || b.fields['key'] || b.fields['KEY'] || '');
+    case 'mouse_down':
+      return w.mouseDown();
+    case 'mouse_click':
+      return w.clickedOn(b.fields['actor'] ?? b.fields['__p_actor'] ?? '');
+    case 'check_screen': {
+      const cond = w.bool(evalInput(w, b, 'screen', ctx));
+      const stay = (b.fields['is_stay'] ?? 'true') !== 'false';
+      return stay ? cond : !cond;
+    }
+    case 'get_sensing_current_scene':
+      return w.sceneIdIs(b.fields['scene'] ?? b.fields['__p_scene'] ?? '');
+    case 'get_current_scene':
+      return b.fields['scene'] ?? b.fields['__p_scene'] ?? '';
+    case 'get_3':
+      return w.actorProp(b.fields['sprite'] ?? b.fields['SPRITE'] ?? '', b.fields['attribute'] ?? b.fields['ATTRIBUTE'] ?? '0');
     default:
       throw new Error(`解释器不支持的表达式积木：${b.type}`);
   }
 }
 
 function evalInput(w: World, b: Block, name: string, ctx: Ctx): unknown {
-  const v = b.inputs[name];
+  // K4 域块槽位大小写不统一（VALUE / value / TEXT），与编译器保持同一套别名回退
+  const v = b.inputs[name] ?? b.inputs[name.toUpperCase()] ?? b.inputs[name.toLowerCase()];
   if (!v) return '';
   return v.kind === 'literal' ? v.value : evalExpr(w, v.block, ctx);
 }
@@ -216,10 +235,13 @@ class ProcReturn {
 function* interpretStatement(w: World, actor: RuntimeActor, b: Block, ctx: Ctx): Generator<unknown, unknown, unknown> {
   switch (b.type) {
     case 'variables_set':
-      w.setVar(b.fields['variable'] ?? '', evalInput(w, b, 'value', ctx));
+      w.setVar(b.fields['variable'] ?? b.fields['VAR'] ?? '', evalInput(w, b, 'value', ctx));
       return;
     case 'variables_change':
-      w.setVar(b.fields['variable'] ?? '', w.num(w.getVar(b.fields['variable'] ?? '')) + w.num(evalInput(w, b, 'value', ctx)));
+      w.setVar(
+        b.fields['variable'] ?? b.fields['VAR'] ?? '',
+        w.num(w.getVar(b.fields['variable'] ?? b.fields['VAR'] ?? '')) + w.num(evalInput(w, b, 'value', ctx)),
+      );
       return;
     case 'wait':
       yield w.num(evalInput(w, b, 'time', ctx));
@@ -236,11 +258,13 @@ function* interpretStatement(w: World, actor: RuntimeActor, b: Block, ctx: Ctx):
       w.log(evalInput(w, b, 'console_log', ctx));
       return;
     case 'controls_if': {
-      const condKeys = Object.keys(b.inputs).filter((k) => k.startsWith('IF')).sort();
+      const condKeys = Object.keys(b.inputs)
+        .filter((k) => k.startsWith('IF'))
+        .sort((x, y) => Number(x.slice(2)) - Number(y.slice(2)));
       let done = false;
       for (let i = 0; i < condKeys.length; i++) {
         if (w.bool(evalInput(w, b, condKeys[i], ctx))) {
-          { const __r = yield* interpretChain(w, actor, b.statements[`DO${i}`] ?? null, ctx); if (__r instanceof ProcReturn) return __r; }
+          { const __r = yield* interpretChain(w, actor, b.statements[`DO${i}`] ?? (i === 0 ? b.statements['DO'] ?? null : null), ctx); if (__r instanceof ProcReturn) return __r; }
           done = true;
           break;
         }
