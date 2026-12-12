@@ -35,6 +35,15 @@
     }
     el.textContent = text;
     el.style.background = tone === 'err' ? 'rgba(190,40,40,.75)' : 'rgba(0,0,0,.55)';
+    el.style.opacity = '1';
+    el.style.transition = 'opacity .4s ease';
+    // 读条只在加载时露个脸，正常播放后自动淡出，别挡住作品左上角的血条/UI
+    clearTimeout(el._ppHide);
+    if (tone !== 'err') {
+      el._ppHide = setTimeout(() => {
+        el.style.opacity = '0';
+      }, 2200);
+    }
   }
 
   function mount(iframe) {

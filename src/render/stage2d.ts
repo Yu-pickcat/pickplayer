@@ -39,8 +39,16 @@ export class AssetPool {
           resolve(img.naturalWidth > 0);
         };
         img.onerror = () => {
-          this.failed.add(url);
-          resolve(false);
+          // 音频/视频用 Image 探测必然失败，先用 HEAD 看 content-type 再决定算不算「缺失」
+          fetch(url, { method: 'HEAD' })
+            .then((r) => {
+              const ct = r.headers.get('content-type') || '';
+              if (ct.startsWith('image/')) {
+                this.failed.add(url);
+                resolve(false);
+              } else resolve(true);
+            })
+            .catch(() => resolve(true));
         };
         img.src = url;
       });
@@ -131,6 +139,15 @@ export function fitCanvas(canvas: HTMLCanvasElement, project: Project): number {
 export function collectAssetUrls(project: Project): string[] {
   const urls: string[] = [];
   for (const s of project.styles.values()) urls.push(s.url);
-  for (const a of project.audios.values()) urls.push(a.url);
-  return urls;
+  // 音频不进图片池：AssetPool 用 Image 探测，音频必然报失败，
+  // 体检面板就会平白显示「素材缺失 8」，音频由 world.audio 单独加载
+  return urls.filter(isImageUrl);
+}
+
+const AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac|mp4|webm)(\?|#|$)/i;
+
+function isImageUrl(url: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('data:image/')) return true;
+  return !AUDIO_EXT.test(url);
 }

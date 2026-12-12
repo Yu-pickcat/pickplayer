@@ -38,3 +38,11 @@ main { position: relative; flex: 1; display: grid; place-items: center; overflow
 .tier-approx { color: #e6b23f; background: rgba(217,165,52,.12); }
 .tier-unverified { color: #79a2e6; background: rgba(90,138,214,.12); }
 .tier-unsupported { color: #e26565; background: rgba(207,77,77,.12); }
+
+/* 内嵌模式（PICKCAT 插件 / iframe）：只留舞台，撑满宿主容器 */
+body.pp-embed .bar,
+body.pp-embed #audit,
+body.pp-embed #report,
+body.pp-embed #drop { display: none !important; }
+body.pp-embed main { height: 100%; }
+body.pp-embed #hosts { height: 100%; }
