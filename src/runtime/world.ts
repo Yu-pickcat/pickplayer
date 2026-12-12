@@ -46,6 +46,19 @@ export interface RuntimeActor {
   draggable?: boolean;
   /** 阵营：camp_red / camp_yellow / camp_blue / no_camp */
   camp?: string;
+  /** 宽/高各自缩放倍率（默认 1） */
+  sx?: number;
+  sy?: number;
+  /** 翻转 */
+  flipX?: boolean;
+  flipY?: boolean;
+  /** 旋转方式：0 自由 / 1 左右翻转 / 2 不旋转 */
+  rotationType?: string;
+  /** 抖动截止时间与幅度 */
+  shakeUntil?: number;
+  shakeAmp?: number;
+  /** 匀速移动（「设置速度」积木） */
+  vel?: { vx: number; vy: number };
   /** 物理体（参加物理世界后才有） */
   phys?: {
     vx: number;
@@ -1218,9 +1231,10 @@ export class World {
       return { w: (img?.naturalWidth || 40) * s, h: (img?.naturalHeight || 40) * s };
     };
     const moving = [...this.actors.values()].filter((a) => a.phys && a.visible);
+    this.applyVelocity(dt);
     for (const a of moving) {
       const p = a.phys!;
-      if (p.gravity) p.vy -= 980 * dt;
+      if (p.gravity) p.vy -= this.gravity * dt;
       // 摩擦按秒衰减，避免和帧率绑死
       if (p.friction > 0) {
         const k = Math.max(0, 1 - p.friction * dt);
@@ -1323,11 +1337,308 @@ export class World {
     this.cloudSet(name, method === 'decrease' ? cur - d : cur + d);
   }
 
+  // ---- 画笔印刻 / 角色外观 ----
+  /** 把角色当前造型一次性印到画笔层（「画到画笔图层」「图章」）*/
+  stampActor(target?: RuntimeActor | null): void {
+    const t = target ?? this.current;
+    if (!t) return;
+    const style = this.styleOf(t);
+    const img = style ? this.pool.get(style.url) : null;
+    if (!style || !img) return;
+    const W = this.stageWidth();
+    const H = this.stageHeight();
+    const dpr = this.penLayerDpr || 1;
+    const cx = this.ensurePenLayer(W, H, dpr);
+    if (!cx) return;
+    const s = t.scale / 100;
+    const dw = img.naturalWidth * s * (t.sx ?? 1);
+    const dh = img.naturalHeight * s * (t.sy ?? 1);
+    cx.save();
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cx.translate(W / 2 + t.x, H / 2 - t.y);
+    cx.rotate((-t.rotation * Math.PI) / 180);
+    cx.scale(t.flipX ? -1 : 1, t.flipY ? -1 : 1);
+    cx.drawImage(img, -style.centerPoint.x - dw / 2, style.centerPoint.y - dh / 2, dw, dh);
+    cx.restore();
+  }
+
+  /** 水平/垂直翻转 */
+  flip(mode: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const m = this.str(mode);
+    if (m === '1' || m === 'vertical' || m === 'up_down') a.flipY = !a.flipY;
+    else a.flipX = !a.flipX;
+  }
+
+  /** 旋转方式：0 自由旋转 / 1 左右翻转 / 2 不旋转 */
+  setRotationType(mode: unknown) {
+    const a = this.current;
+    if (a) a.rotationType = this.str(mode);
+  }
+
+  /** 宽/高单独缩放（百分比增减）*/
+  changeSizeScale(kind: unknown, amount: unknown, mode: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const k = this.str(kind) === 'height' ? 'sy' : 'sx';
+    const v = Math.max(0.01, (a[k] ?? 1) + (this.str(mode) === 'decrease' ? -1 : 1) * this.num(amount) / 100);
+    a[k] = Math.min(20, v);
+  }
+
+  /** 抖动：只影响渲染偏移，不动真实坐标 */
+  shake(seconds: unknown, amp = 6) {
+    const a = this.current;
+    if (!a) return;
+    a.shakeUntil = performance.now() + Math.max(0.1, this.num(seconds) || 0.4) * 1000;
+    a.shakeAmp = amp;
+  }
+
+  /** 渲染时的抖动偏移 */
+  shakeOffset(a: RuntimeActor): { dx: number; dy: number } {
+    if (!a.shakeUntil || performance.now() > a.shakeUntil) return { dx: 0, dy: 0 };
+    const k = a.shakeAmp || 6;
+    return { dx: (Math.random() - 0.5) * k * 2, dy: (Math.random() - 0.5) * k * 2 };
+  }
+
+  // ---- 匀速移动（「设置速度」：一直朝某个方向走）----
+  setVelocity(speed: unknown, dir: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const v = this.num(speed);
+    const rad = (this.num(dir) * Math.PI) / 180;
+    a.vel = { vx: Math.cos(rad) * v, vy: Math.sin(rad) * v };
+  }
+  private applyVelocity(dt: number) {
+    for (const a of this.actors.values()) {
+      if (!a.vel || a.phys) continue;
+      a.x += a.vel.vx * dt;
+      a.y += a.vel.vy * dt;
+    }
+  }
+
+  // ---- 物理参数补充 ----
+  gravity = 980;
+  setWorldGravity(v: unknown) { this.gravity = this.num(v) || 980; }
+  /** 物理体的速度（方向 + 速度）*/
+  setPhysVelocity(speed: unknown, dir: unknown) {
+    const a = this.current;
+    if (!a) return;
+    if (!a.phys) this.setPhysics(true);
+    if (!a.phys) return;
+    const v = this.num(speed);
+    const rad = (this.num(dir) * Math.PI) / 180;
+    a.phys.vx = Math.cos(rad) * v;
+    a.phys.vy = Math.sin(rad) * v;
+  }
+  addImpulse(fx: unknown, fy: unknown) {
+    const a = this.current;
+    if (!a?.phys) return;
+    a.phys.vx += this.num(fx);
+    a.phys.vy += this.num(fy);
+  }
+
+  // ---- 绕角色旋转 ----
+  rotateAround(target: unknown, degrees: unknown) {
+    const a = this.current;
+    const t = this.resolveActor(target);
+    if (!a || !t) return;
+    const rad = (this.num(degrees) * Math.PI) / 180;
+    const dx = a.x - t.x;
+    const dy = a.y - t.y;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    a.x = t.x + dx * cos - dy * sin;
+    a.y = t.y + dx * sin + dy * cos;
+    a.rotation += this.num(degrees);
+  }
+
+  // ---- 云变量显示浮层 ----
+  private cloudVarEl: HTMLDivElement | null = null;
+  private cloudVarShown = new Set<string>();
+  showCloudVar(name: string, on: boolean) {
+    if (!name) return;
+    if (on) this.cloudVarShown.add(name);
+    else this.cloudVarShown.delete(name);
+    this.renderCloudVars();
+  }
+  private renderCloudVars() {
+    if (!this.cloudVarShown.size) {
+      this.cloudVarEl?.remove();
+      this.cloudVarEl = null;
+      return;
+    }
+    if (!this.cloudVarEl) {
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;left:12px;top:56px;z-index:20;background:rgba(18,20,26,.9);color:#f2f4f8;'
+        + 'font:13px/1.7 system-ui,"Microsoft YaHei";padding:8px 12px;border-radius:10px;pointer-events:none';
+      document.body.appendChild(el);
+      this.cloudVarEl = el;
+    }
+    this.cloudVarEl.textContent = [...this.cloudVarShown]
+      .map((n) => `${n}：${this.str(this.cloudGet(n))}`)
+      .join('\n');
+    this.cloudVarEl.style.whiteSpace = 'pre';
+  }
+
+  // ---- 画笔颜色（官方按 色相/饱和度/明度/透明度 分段设置）----
+  private penHsl = { h: 210, s: 20, l: 25, a: 1 };
+  private syncPenColor() {
+    const { h, s, l } = this.penHsl;
+    const c = (1 - Math.abs((2 * (l / 100)) - 1)) * (s / 100);
+    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+    const m = (l / 100) - c / 2;
+    const seg = Math.floor(((h % 360) + 360) % 360 / 60);
+    const rgb = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][seg] ?? [0, 0, 0];
+    const hex = rgb.map((v) => Math.round((v + m) * 255).toString(16).padStart(2, '0')).join('');
+    this.penColor = `#${hex}`;
+  }
+  setPenColorProp(scope: string, v: unknown) {
+    const n = this.num(v);
+    if (scope === 'saturation') this.penHsl.s = Math.min(100, Math.max(0, n));
+    else if (scope === 'brightness') this.penHsl.l = Math.min(100, Math.max(0, n));
+    else if (scope === 'alpha') this.penHsl.a = Math.min(1, Math.max(0, n > 1 ? n / 100 : n));
+    else this.penHsl.h = ((n % 360) + 360) % 360;
+    this.syncPenColor();
+  }
+  changePenColorProp(scope: string, delta: unknown) {
+    const d = this.num(delta);
+    const cur = scope === 'saturation' ? this.penHsl.s
+      : scope === 'brightness' ? this.penHsl.l
+        : scope === 'alpha' ? this.penHsl.a * 100 : this.penHsl.h;
+    this.setPenColorProp(scope, cur + d);
+  }
+  changePenSize(delta: unknown) {
+    this.penWidth = Math.max(1, Math.min(200, this.penWidth + this.num(delta)));
+  }
+  fillColor = '#cc66cc';
+  setFillStyle(color: unknown) { this.fillColor = this.str(color) || '#cc66cc'; }
+  /** 「设置画笔路径」：start_point 落笔、end_point 收笔 */
+  setPenPath(point: unknown) {
+    if (this.str(point) === 'end_point') this.penUp();
+    else this.penDown();
+  }
+
+  // ---- 云列表：离线落 localStorage，逻辑自洽 ----
+  private cloudListKey(name: string): string { return `pp:cloudlist:${name}`; }
+  cloudListGet(name: string): unknown[] {
+    try {
+      const raw = localStorage.getItem(this.cloudListKey(name));
+      const v = raw ? JSON.parse(raw) : null;
+      return Array.isArray(v) ? v : [];
+    } catch { return []; }
+  }
+  private cloudListSave(name: string, arr: unknown[]) {
+    try { localStorage.setItem(this.cloudListKey(name), JSON.stringify(arr)); } catch { /* 忽略 */ }
+    this.cloudVisible.add(name);
+  }
+  cloudVisible = new Set<string>();
+  cloudListAppend(name: string, v: unknown, pos: string) {
+    const arr = this.cloudListGet(name);
+    if (this.str(pos) === 'first') arr.unshift(v);
+    else arr.push(v);
+    this.cloudListSave(name, arr);
+  }
+  cloudListInsert(name: string, index: unknown, v: unknown) {
+    const arr = this.cloudListGet(name);
+    const i = Math.max(0, Math.min(arr.length, Math.round(this.num(index)) - 1));
+    arr.splice(i, 0, v);
+    this.cloudListSave(name, arr);
+  }
+  cloudListReplace(name: string, index: unknown, v: unknown, type: string) {
+    const arr = this.cloudListGet(name);
+    const i = this.str(type) === 'last' ? arr.length - 1 : Math.round(this.num(index)) - 1;
+    if (i >= 0 && i < arr.length) arr[i] = v;
+    this.cloudListSave(name, arr);
+  }
+  cloudListDelete(name: string, index: unknown, type: string) {
+    const arr = this.cloudListGet(name);
+    const t = this.str(type);
+    if (t === 'all') arr.length = 0;
+    else {
+      const i = t === 'last' ? arr.length - 1 : Math.round(this.num(index)) - 1;
+      if (i >= 0 && i < arr.length) arr.splice(i, 1);
+    }
+    this.cloudListSave(name, arr);
+  }
+  cloudListIndexOf(name: string, v: unknown): number {
+    return this.cloudListGet(name).indexOf(v) + 1;
+  }
+  cloudListLength(name: string): number { return this.cloudListGet(name).length; }
+
+  // ---- 排行榜：拿云列表数据画一个浮层 ----
+  private rankEl: HTMLDivElement | null = null;
+  showRanking(listName: string) {
+    const arr = this.cloudListGet(listName);
+    const rows = [...arr].sort((a, b) => Number(b) - Number(a)).slice(0, 10);
+    if (!this.rankEl) {
+      const el = document.createElement('div');
+      el.style.cssText = 'position:fixed;right:16px;top:56px;z-index:20;background:rgba(18,20,26,.92);color:#f2f4f8;'
+        + 'font:13px/1.7 system-ui,"Microsoft YaHei";padding:10px 14px;border-radius:10px;min-width:150px;pointer-events:none';
+      document.body.appendChild(el);
+      this.rankEl = el;
+    }
+    this.rankEl.textContent = '';
+    const title = document.createElement('div');
+    title.textContent = '排行榜';
+    title.style.cssText = 'font-weight:600;margin-bottom:4px';
+    this.rankEl.appendChild(title);
+    rows.forEach((v, i) => {
+      const line = document.createElement('div');
+      line.textContent = `${i + 1}. ${this.str(v)}`;
+      this.rankEl!.appendChild(line);
+    });
+  }
+  hideRanking() {
+    this.rankEl?.remove();
+    this.rankEl = null;
+  }
+
+  // ---- 音量/倍速：把设置记下来，下次播放同一条音效时生效 ----
+  private audioOverride = new Map<string, { volume?: number; rate?: number }>();
+  setAudioParam(id: unknown, key: string, value: unknown) {
+    const k = typeof id === 'string' ? id : this.str(id);
+    if (!k) return;
+    if (k === '__all_audios') {
+      this.audioAll[key === 'rate' ? 'rate' : 'volume'] = this.num(value);
+      return;
+    }
+    const cur = this.audioOverride.get(k) ?? {};
+    if (key === 'rate') cur.rate = this.num(value) || 1;
+    else cur.volume = this.num(value);
+    this.audioOverride.set(k, cur);
+  }
+  private audioAll: { volume?: number; rate?: number } = {};
+
+  // ---- MIDI：离线用 WebAudio 合成单音，至少能听见旋律 ----
+  private midiCtx: AudioContext | null = null;
+  midiNote(note: unknown, beats: unknown) {
+    const n = Math.round(this.num(note));
+    const dur = Math.max(0.05, this.num(beats) || 0.25) * 0.5;
+    try {
+      this.midiCtx ??= new AudioContext();
+      const ctx = this.midiCtx;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = 440 * Math.pow(2, (n - 69) / 12);
+      gain.gain.value = 0.12;
+      osc.connect(gain).connect(ctx.destination);
+      const t = ctx.currentTime;
+      osc.start(t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+      osc.stop(t + dur);
+    } catch { /* 没有音频环境就静音 */ }
+  }
+
   // ---- 声音（编译层调用；id 可以是音效 id 或名字）----
   playAudio(id: unknown, volume: unknown = 100, rate: unknown = 1): number {
     const key = typeof id === 'string' ? id : this.str(id);
     if (!key) return 0;
-    return this.audio.play(key, this.num(volume) || 100, this.num(rate) || 1);
+    const ov = this.audioOverride.get(key);
+    const vol = ov?.volume ?? this.audioAll.volume ?? (this.num(volume) || 100);
+    const rt = ov?.rate ?? this.audioAll.rate ?? (this.num(rate) || 1);
+    return this.audio.play(key, vol, rt);
   }
 
   /** 播放并等待：返回需要等待的秒数（0 表示无需等待） */

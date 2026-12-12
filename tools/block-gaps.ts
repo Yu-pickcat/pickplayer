@@ -6,6 +6,7 @@ import { Compiler } from '../src/core/compile';
 const dir = 'works';
 const files = readdirSync(dir).filter((f) => f.startsWith('k4-')).slice(0, Number(process.argv[2] ?? 40));
 const tally = new Map();
+const errs = new Map<string, number>();
 let scripts = 0, fail = 0;
 
 for (const f of files) {
@@ -23,11 +24,13 @@ for (const f of files) {
         const k = m[1].split(':')[0];
         tally.set(k, (tally.get(k) ?? 0) + 1);
       }
-    } catch (e) { fail++; if (fail < 4) console.log('ERR', String(e).slice(0,160)); }
+    } catch (e) { fail++; errs.set(String(e).slice(0, 80), (errs.get(String(e).slice(0, 80)) ?? 0) + 1); if (fail < 4) console.log('ERR', String(e).slice(0,160)); }
   }
 }
 console.log(`文件 ${files.length} 个，脚本 ${scripts} 条，编译失败 ${fail}`);
-console.log([...tally.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25).map(([k, n]) => `${k} ×${n}`).join('\n'));
+console.log([...errs.entries()].map(([k, n]) => `${k} ×${n}`).join('\n'));
+console.log([...tally.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ×${n}`).join('\n'));
+
 
 
 

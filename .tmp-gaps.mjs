@@ -843,10 +843,10 @@ var Compiler = class {
         out.push(`w.faceTo(${this.exprOf(b, "sprite", "")});`);
         return;
       case "set_layer_with_pen":
-        out.push(`w.editorOnly('set_layer_with_pen');`);
+        out.push("w.stampActor();");
         return;
       case "show_ranking":
-        out.push(`w.editorOnly('show_ranking');`);
+        out.push(`w.showRanking(${strLit(b.fields["VAR"] ?? "")});`);
         return;
       case "set_scene_transition":
         return;
@@ -880,8 +880,10 @@ var Compiler = class {
         out.push(`w.cloudSet(${strLit(b.fields["VAR"] ?? "")}, ${this.exprOf(b, "VALUE", 0)});`);
         return;
       case "cloud_lists_append":
+        out.push(`w.cloudListAppend(${strLit(b.fields["VAR"] ?? "")}, ${this.inputExpr(pickInput(b, "VALUE"), "")}, ${strLit(b.fields["POS"] ?? "last")});`);
+        return;
       case "cloud_lists_delete":
-        out.push(`w.editorOnly('${b.type}');`);
+        out.push(`w.cloudListDelete(${strLit(b.fields["VAR"] ?? "")}, ${this.nIn(pickInput(b, "INDEX"), 1)}, ${strLit(b.fields["TYPE"] ?? "nth")});`);
         return;
       case "set_costume":
         out.push(`w.setStyleByIndex(w.current, ${this.nIn(b.inputs["index"] ?? b.inputs["INDEX"], 1)});`);
@@ -904,18 +906,45 @@ var Compiler = class {
       case "stop":
         out.push("return;");
         return;
-      case "create_stage_dialog":
-      case "self_set_pen_color_property":
-      case "self_change_pen_color_property_2":
-      case "set_theatre_layer":
-      case "show_hide_variable":
-      case "self_set_role_camp":
-      case "physics2_set_speed":
-      case "physics2_apply_force":
-      case "physics2_set_gravity":
       case "physics2_create_body":
-      case "self_set_rotation_type":
         out.push(`w.editorOnly('${b.type}');`);
+        return;
+      case "physics2_apply_force":
+      case "physics2_set_force":
+      case "please_force":
+      case "physics2_set_force_in_time": {
+        const f = this.nIn(pickInput(b, "value") ?? pickInput(b, "force"), 0);
+        const dir2 = this.nIn(pickInput(b, "dir") ?? pickInput(b, "direction"), 0);
+        out.push(`w.addImpulse(${num2(`(${f}) * Math.cos((${dir2}) * Math.PI / 180)`)}, ${num2(`(${f}) * Math.sin((${dir2}) * Math.PI / 180)`)});`);
+        return;
+      }
+      case "set_force":
+        out.push(`w.addImpulse(${this.nIn(pickInput(b, "x") ?? pickInput(b, "X"), 0)}, ${this.nIn(pickInput(b, "y") ?? pickInput(b, "Y"), 0)});`);
+        return;
+      case "physics2_set_speed":
+      case "set_velocity":
+        out.push(`w.setPhysVelocity(${this.nIn(pickInput(b, "value"), 0)}, ${this.nIn(pickInput(b, "dir"), 0)});`);
+        return;
+      case "physics2_set_gravity": {
+        const g = this.nIn(pickInput(b, "value"), 980);
+        out.push(`w.setWorldGravity(${g});`);
+        return;
+      }
+      case "self_set_rotation_type":
+        out.push(`w.setRotationType(${strLit(b.fields["rotation_type"] ?? "0")});`);
+        return;
+      case "self_flip":
+        out.push(`w.flip(${strLit(b.fields["options"] ?? "0")});`);
+        return;
+      case "add_width_height_scale_2":
+        out.push(`w.changeSizeScale(${strLit(b.fields["type"] ?? "width")}, ${this.nIn(pickInput(b, "value"), 0)}, ${strLit(b.fields["increase"] ?? "increase")});`);
+        return;
+      case "self_shake":
+        out.push(`w.shake(${this.nIn(pickInput(b, "time") ?? pickInput(b, "duration"), 0.4)});`);
+        return;
+      case "set_layer_with_pen":
+      case "image_stamp":
+        out.push("w.stampActor();");
         return;
       case "physics2_set_boundary":
         out.push(`w.setBoundary(${strLit(b.fields["physics_bound_type"] ?? "not_bound")});`);
@@ -943,17 +972,25 @@ var Compiler = class {
       case "self_glide_coordinate_y":
         out.push(`w.glideTo(w.current ? w.current.x : 0, ${this.nIn(b.inputs["value"] ?? b.inputs["y"] ?? b.inputs["Y"])}, ${this.nIn(b.inputs["seconds"] ?? b.inputs["time"], 1)});`);
         return;
-      case "self_shake":
-      case "cloud_lists_insert_value":
-      case "show_hide_cloud_list":
       case "show_hide_cloud_variable":
+        out.push(`w.showCloudVar(${strLit(b.fields["VAR"] ?? "")}, ${(b.fields["FUNC"] ?? "show") === "show"});`);
+        return;
+      case "set_actor_as":
+        out.push(`w.setPhysics(${b.fields["physics_body_type"] !== "exit_physics_world"});`);
+        return;
+      case "self_rotate_around":
+        out.push(`w.rotateAround(${this.exprOf(b, "sprite", "")}, ${this.nIn(pickInput(b, "degrees"), 0)});`);
+        return;
+      case "play_words_audio_wait": {
+        const t = this.exprOf(b, "text", "");
+        out.push(`w.speakWords(${t});`);
+        out.push(`yield; yield;`);
+        return;
+      }
       case "show_hide_video":
       case "continue_pause_video":
       case "play_video_until_end":
-      case "set_volume_or_rate_2":
-      case "hide_ranking":
-      case "add_width_height_scale_2":
-        out.push(`w.editorOnly('${b.type}');`);
+        out.push(`w.editorOnly('\u5E73\u53F0\u9650\u5236:\u89C6\u9891');`);
         return;
       // ---- KN 公开作品常用积木（社区样本暴露）----
       case "set_sprite_style":
@@ -1006,9 +1043,22 @@ var Compiler = class {
         out.push("w.restart();");
         return;
       case "play_video":
-      case "physics2_set_resilience":
+        out.push(`w.editorOnly('\u5E73\u53F0\u9650\u5236:\u89C6\u9891');`);
+        return;
       case "set_draggable":
         out.push(`w.editorOnly('${b.type}');`);
+        return;
+      case "physics2_set_resilience":
+        out.push(`w.setBounce(${this.nIn(pickInput(b, "value"), 0)});`);
+        return;
+      case "physics2_set_mass":
+        out.push(`w.setMass(${this.nIn(pickInput(b, "value"), 1)});`);
+        return;
+      case "physics2_set_flexibility":
+        out.push(`w.setFriction(${this.nIn(pickInput(b, "value"), 0)});`);
+        return;
+      case "self_set_boundary":
+        out.push(`w.setBoundary(${strLit(b.fields["physics_bound_type"] ?? b.fields["bound_type"] ?? "all_bounds")});`);
         return;
       case "translate":
         return;
@@ -1126,20 +1176,92 @@ var Compiler = class {
       case "reset_timer":
         out.push("w.resetTimer();");
         return;
-      case "self_enable_physics":
+      // ---- 画笔颜色 / 路径 / 填充 ----
+      case "self_set_pen_color_property":
+        out.push(`w.setPenColorProp(${strLit(b.fields["scope"] ?? "hue")}, ${this.nIn(pickInput(b, "val"), 0)});`);
+        return;
+      case "self_change_pen_color_property":
+      case "self_change_pen_color_property_2":
+        out.push(`w.changePenColorProp(${strLit(b.fields["scope"] ?? "hue")}, ${(b.fields["increase"] ?? "increase") === "decrease" ? "-" : ""}${this.nIn(pickInput(b, "steps"), 0)});`);
+        return;
+      case "self_change_pen_size":
+        out.push(`w.changePenSize(${this.nIn(pickInput(b, "steps"), 0)});`);
+        return;
+      case "set_pen_path":
+        out.push(`w.setPenPath(${strLit(b.fields["point"] ?? "start_point")});`);
+        return;
+      case "set_fill_style":
+        out.push(`w.setFillStyle(${strLit(b.fields["color"] ?? "#cc66cc")});`);
+        return;
+      // ---- 云列表 ----
+      case "cloud_lists_append":
+        out.push(`w.cloudListAppend(${strLit(b.fields["VAR"] ?? "")}, ${this.inputExpr(pickInput(b, "VALUE"), "")}, ${strLit(b.fields["POS"] ?? "last")});`);
+        return;
+      case "cloud_lists_insert_value":
+        out.push(`w.cloudListInsert(${strLit(b.fields["VAR"] ?? "")}, ${this.nIn(pickInput(b, "INDEX"), 1)}, ${this.inputExpr(pickInput(b, "VALUE"), "")});`);
+        return;
+      case "cloud_lists_replace":
+        out.push(`w.cloudListReplace(${strLit(b.fields["VAR"] ?? "")}, ${this.nIn(pickInput(b, "INDEX"), 1)}, ${this.inputExpr(pickInput(b, "VALUE"), "")}, ${strLit(b.fields["TYPE"] ?? "nth")});`);
+        return;
+      case "cloud_lists_delete":
+        out.push(`w.cloudListDelete(${strLit(b.fields["VAR"] ?? "")}, ${this.nIn(pickInput(b, "INDEX"), 1)}, ${strLit(b.fields["TYPE"] ?? "nth")});`);
+        return;
+      case "cloud_lists_index_of":
+        out.push(`void w.cloudListIndexOf(${strLit(b.fields["VAR"] ?? "")}, ${this.inputExpr(pickInput(b, "VALUE"), "")});`);
+        return;
+      case "show_hide_cloud_list": {
+        const fn = b.fields["FUNC"] ?? "show";
+        out.push(`${fn === "hide" ? "w.cloudVisible.delete" : "w.cloudVisible.add"}(${strLit(b.fields["VAR"] ?? "")});`);
+        return;
+      }
+      // ---- 排行榜 / 音量 / MIDI ----
+      case "show_ranking":
+        out.push(`w.showRanking(${strLit(b.fields["VAR"] ?? "")});`);
+        return;
+      case "hide_ranking":
+        out.push("w.hideRanking();");
+        return;
+      case "set_volume_or_rate_2":
+        out.push(`w.setAudioParam(${this.inputExpr(pickInput(b, "audio"), "")}, ${strLit(b.fields["audio_key"] ?? "volume")}, ${this.nIn(pickInput(b, "audio_value"), 100)});`);
+        return;
+      case "set_volume_or_rate":
+        out.push(`w.setAudioParam(${this.inputExpr(pickInput(b, "audio"), "")}, ${strLit(b.fields["audio_key"] ?? "volume")}, ${this.nIn(pickInput(b, "audio_value") ?? pickInput(b, "value"), 100)});`);
+        return;
+      case "change_volume_or_rate_2":
+      case "change_volume_or_rate":
+        out.push(`w.setAudioParam(${this.inputExpr(pickInput(b, "audio"), "")}, ${strLit(b.fields["audio_key"] ?? "volume")}, ${this.nIn(pickInput(b, "audio_value") ?? pickInput(b, "value"), 100)});`);
+        return;
+      case "midi_play_num_note":
+        out.push(`w.midiNote(${this.nIn(pickInput(b, "num_note"), 60)}, ${this.nIn(pickInput(b, "beats"), 1)});`);
+        return;
+      case "play_midimusic":
+      case "play_midimusic_till_end":
+      case "play_midimusic_column":
+      case "stop_midimusic":
+      case "set_midimusic_speed":
+        return;
+      case "show_hide_cloud_variable":
+        return;
+      case "auto_player_run_game_ai":
+      case "auto_player_train_save_restart":
+      case "auto_player_init_new_model":
+      case "auto_player_use_model_unsupervised":
+      case "auto_player_use_model_supervised":
+        out.push(`w.editorOnly('\u5E73\u53F0\u9650\u5236:AI');`);
+        return;
+      case "set_camera_status":
+      case "set_camera_opcity":
+      case "enable_voice_detection":
+        out.push(`w.editorOnly('\u5E73\u53F0\u9650\u5236:\u6444\u50CF\u5934/\u8BED\u97F3');`);
+        return;
       case "self_set_boundary":
       case "self_texture":
       case "self_set_restitution":
-      case "auto_player_run_game_ai":
-      case "auto_player_train_save_restart":
       case "set_force":
       case "set_actor_as":
       case "self_rotate_around":
       case "self_change_effect_2":
       case "self_flip":
-      case "auto_player_init_new_model":
-      case "auto_player_use_model_unsupervised":
-      case "auto_player_use_model_supervised":
       case "stop_midimusic":
       case "play_midimusic":
       case "play_midimusic_till_end":
@@ -1148,12 +1270,9 @@ var Compiler = class {
       case "midi_play_num_note":
       case "change_volume_or_rate_2":
       case "play_words_audio_wait":
-      case "enable_voice_detection":
       case "cloud_lists_replace":
       case "cloud_lists_index_of":
       case "set_pen_path":
-      case "set_camera_status":
-      case "set_camera_opcity":
       case "set_velocity":
       case "set_fill_style":
       case "close_self_dialog":
@@ -1523,6 +1642,10 @@ var Compiler = class {
         return "0";
       case "get_voice_answer":
         return JSON.stringify("");
+      case "get_whole_audios":
+        return JSON.stringify("__all_audios");
+      case "midi_get":
+        return "0";
       case "logic_boolean":
         return b.fields["BOOL"] === "true" ? "true" : "false";
       case "variables_get":
@@ -1816,6 +1939,7 @@ var Compiler = class {
 var dir = "works";
 var files = readdirSync(dir).filter((f) => f.startsWith("k4-")).slice(0, Number(process.argv[2] ?? 40));
 var tally = /* @__PURE__ */ new Map();
+var errs = /* @__PURE__ */ new Map();
 var scripts = 0;
 var fail = 0;
 for (const f of files) {
@@ -1840,9 +1964,11 @@ for (const f of files) {
       }
     } catch (e) {
       fail++;
+      errs.set(String(e).slice(0, 80), (errs.get(String(e).slice(0, 80)) ?? 0) + 1);
       if (fail < 4) console.log("ERR", String(e).slice(0, 160));
     }
   }
 }
 console.log(`\u6587\u4EF6 ${files.length} \u4E2A\uFF0C\u811A\u672C ${scripts} \u6761\uFF0C\u7F16\u8BD1\u5931\u8D25 ${fail}`);
-console.log([...tally.entries()].sort((a, b) => b[1] - a[1]).slice(0, 25).map(([k, n]) => `${k} \xD7${n}`).join("\n"));
+console.log([...errs.entries()].map(([k, n]) => `${k} \xD7${n}`).join("\n"));
+console.log([...tally.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} \xD7${n}`).join("\n"));

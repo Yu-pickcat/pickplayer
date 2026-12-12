@@ -68,11 +68,12 @@ export function renderWorld(
       continue;
     }
     const s = a.scale / 100;
-    const dw = img.naturalWidth * s;
-    const dh = img.naturalHeight * s;
+    const dw = img.naturalWidth * s * (a.sx ?? 1);
+    const dh = img.naturalHeight * s * (a.sy ?? 1);
     const cp = style.centerPoint;
-    const cx = W / 2 + a.x;
-    const cy = H / 2 - a.y;
+    const shake = world.shakeOffset(a);
+    const cx = W / 2 + a.x + shake.dx;
+    const cy = H / 2 - a.y + shake.dy;
     const fx = world.effectStyle(a);
 
     ctx.save();
@@ -80,6 +81,7 @@ export function renderWorld(
     if (fx.filter) ctx.filter = fx.filter;
     ctx.translate(cx, cy);
     ctx.rotate((-a.rotation * Math.PI) / 180);
+    if (a.flipX || a.flipY) ctx.scale(a.flipX ? -1 : 1, a.flipY ? -1 : 1);
     ctx.drawImage(img, -cp.x - dw / 2, cp.y - dh / 2, dw, dh);
     ctx.restore();
     drawn++;

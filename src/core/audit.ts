@@ -36,13 +36,13 @@ export interface AuditReport {
 const VERIFIED_PLATFORMS: Record<string, boolean> = { kn: true, k4: true, k3: true };
 
 /** 能执行但存在已知视觉/音频边界差异的积木族。 */
-const APPROX_PREFIXES = ['midi_', 'sound_', 'play_midimusic', 'midi_play', 'set_midimusic', 'physics'];
+const APPROX_PREFIXES = ['midi_', 'sound_'];
 /** 已实现但语义/动画细节未与官方对齐的积木
- *  已移出：画笔落笔/抬笔/颜色/粗细、克隆（mirror/clone，含克隆体脚本与编号）、场景切换、重新开始、渐变显隐、透明度/亮度/灰度特效 */
+ *  已移出：物理世界族（重力/摩擦/边界/碰撞/速度/力）、画笔落笔抬笔颜色粗细图章、抖动、
+ *  宽高缩放、翻转、云列表、云变量显示、音量倍速、排行榜 */
 const APPROX_EXACT = ['global_animation', 'update_ranking', 'show_hide_ranking', 'color_size_slider', 'set_top_bottom_layer',
-  'set_pen_layer', 'set_pen_path', 'set_layer_with_pen', 'self_set_pen_color_property', 'self_change_pen_color_property',
-  'self_change_pen_color_property_2', 'self_change_pen_size', 'image_stamp', 'self_stress_animation', 'self_text_effect_color',
-  'self_text_effect_text', 'self_text_effect_size', 'self_shake', 'set_fill_style'];
+  'self_stress_animation', 'self_text_effect_color', 'self_text_effect_text', 'self_text_effect_size',
+  'check_running_device', 'text_select_changeable'];
 
 /** 项目禁区：明确不做的兼容方向。 */
 const FORBIDDEN_PREFIXES = ['turtle_', 'boxplay', 'moss_'];
@@ -152,7 +152,7 @@ export function auditProject(p: Project): AuditReport {
     findings.push({
       tier: 'approx',
       label: '已知降级',
-      detail: `${approx.join('、')} 可执行，但画笔/文字/声音存在边界差异`,
+      detail: `${approx.join('、')} 可执行；画笔/声音为引擎近似还原，标「平台限制」的内容需要官方云服务或硬件`,
       count: approx.length,
     });
   }
