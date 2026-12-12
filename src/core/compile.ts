@@ -157,9 +157,13 @@ export class Compiler {
         return;
       }
       case 'repeat_n_times': {
+        const body = b.statements['DO'] ?? null;
         out.push(`for (let __n = 0, __max = ${this.nIn(b.inputs['times'] ?? b.inputs['TIMES'])}; __n < __max; __n++) {`);
-        out.push('  if ((__n & 255) === 255 && w.gate()) yield;');
-        this.emitChain(b.statements['DO'] ?? null, out);
+        // 循环体里在动（位移/旋转/造型/克隆）就按帧节拍让出，否则动画类作品的整段循环
+        // 会在一帧里跑完（转盘瞬间转完、角色瞬移），纯计算循环仍然连跑保证性能
+        const animated = this.isAnimatedChain(body);
+        out.push(animated ? '  if ((__n & 3) === 3) yield;' : '  if ((__n & 255) === 255 && w.gate()) yield;');
+        this.emitChain(body, out);
         out.push('}');
         return;
       }
@@ -913,6 +917,25 @@ export class Compiler {
         }
         throw new UnsupportedBlock(b.type, b.id);
     }
+  }
+
+  /** 循环体是不是在「动」：位移/旋转/造型/克隆/画笔/等待/说话。
+   *  这类循环官方是一帧推进一步，必须让出帧，否则动画会在单帧内跑完。 */
+  private isAnimatedChain(head: Block | null): boolean {
+    const RE = /move|rotate|glide|position|style|costume|clone|mirror|shake|scale|forward|face|bounce|screen|say|wait|pen|stamp|physics|jump|drag/i;
+    let b: Block | null = head;
+    let guard = 0;
+    while (b && guard++ < 200) {
+      if (RE.test(b.type)) return true;
+      for (const v of Object.values(b.inputs)) {
+        if (v.kind === 'block' && RE.test(v.block.type)) return true;
+      }
+      for (const s of Object.values(b.statements)) {
+        if (s && this.isAnimatedChain(s)) return true;
+      }
+      b = b.next;
+    }
+    return false;
   }
 
   private emitIf(b: Block, out: string[]): void {

@@ -78,6 +78,7 @@ function parseScripts(bd, issues) {
     const inputs = {};
     const statements = {};
     let next = null;
+    const usedNames = /* @__PURE__ */ new Map();
     for (const [childId, c] of Object.entries(connOf(id))) {
       if (c.type === "next") {
         next = build(childId, depth + 1);
@@ -91,7 +92,9 @@ function parseScripts(bd, issues) {
       } else if (childRaw["is_output"] === true) {
         inputs[c.inputName] = { kind: "block", block: child };
       } else {
-        statements[c.inputName] = child;
+        const n = usedNames.get(c.inputName) ?? 0;
+        usedNames.set(c.inputName, n + 1);
+        statements[n === 0 ? c.inputName : `${c.inputName}${n}`] = child;
       }
     }
     return normalize({ type, id, inputs, statements, fields, next }, issues);
@@ -339,16 +342,21 @@ function parseDomain(raw, issues, depth = 0, k3 = false) {
   const branches = arr(b["child_block"]);
   const multi = branches.length > 0 && Array.isArray(branches[0]);
   const condLen = arr(b["conditions"]).length;
-  const trailingEmpty = branches.length === condLen + 1 && !branches[condLen];
   if (multi) {
     branches.forEach((seg, i) => {
       statements[`DO${i}`] = chainOf(arr(seg), issues, depth + 1, k3);
     });
-  } else if (branches.length && condLen > 0 && (branches.length === condLen || trailingEmpty)) {
+  } else if (branches.length && condLen >= 2 && branches.length >= condLen) {
     for (let i = 0; i < condLen; i += 1) {
       const one = branches[i];
       statements[`DO${i}`] = one ? parseDomain(one, issues, depth + 1, k3) : null;
     }
+    if (branches.length > condLen) {
+      statements["ELSE"] = chainOf(branches.slice(condLen), issues, depth + 1, k3);
+    }
+  } else if (branches.length && condLen === 1 && branches.length === 1) {
+    const one = branches[0];
+    statements["DO0"] = one ? parseDomain(one, issues, depth + 1, k3) : null;
   } else if (branches.length) {
     statements["DO"] = chainOf(branches, issues, depth + 1, k3);
   }
@@ -761,9 +769,11 @@ var Compiler = class {
         return;
       }
       case "repeat_n_times": {
+        const body = b.statements["DO"] ?? null;
         out.push(`for (let __n = 0, __max = ${this.nIn(b.inputs["times"] ?? b.inputs["TIMES"])}; __n < __max; __n++) {`);
-        out.push("  if ((__n & 255) === 255 && w.gate()) yield;");
-        this.emitChain(b.statements["DO"] ?? null, out);
+        const animated = this.isAnimatedChain(body);
+        out.push(animated ? "  if ((__n & 3) === 3) yield;" : "  if ((__n & 255) === 255 && w.gate()) yield;");
+        this.emitChain(body, out);
         out.push("}");
         return;
       }
@@ -1542,6 +1552,24 @@ var Compiler = class {
         }
         throw new UnsupportedBlock(b.type, b.id);
     }
+  }
+  /** 循环体是不是在「动」：位移/旋转/造型/克隆/画笔/等待/说话。
+   *  这类循环官方是一帧推进一步，必须让出帧，否则动画会在单帧内跑完。 */
+  isAnimatedChain(head) {
+    const RE = /move|rotate|glide|position|style|costume|clone|mirror|shake|scale|forward|face|bounce|screen|say|wait|pen|stamp|physics|jump|drag/i;
+    let b = head;
+    let guard = 0;
+    while (b && guard++ < 200) {
+      if (RE.test(b.type)) return true;
+      for (const v of Object.values(b.inputs)) {
+        if (v.kind === "block" && RE.test(v.block.type)) return true;
+      }
+      for (const s of Object.values(b.statements)) {
+        if (s && this.isAnimatedChain(s)) return true;
+      }
+      b = b.next;
+    }
+    return false;
   }
   emitIf(b, out) {
     const condKeys = Object.keys(b.inputs).filter((k) => k.startsWith("IF")).sort((x, y) => Number(x.slice(2)) - Number(y.slice(2)));

@@ -1,0 +1,28 @@
+{"file":"k4-225219598.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-229579275.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-232723805.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":97}
+{"file":"k4-239445707.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-241065197.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":99}
+{"file":"k4-248469843.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":13}
+{"file":"k4-248522855.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-252154577.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-254484598.json","scene":"背景(4) -> 背景(4)","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-254618553.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-255584133.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-257505573.json","scene":"背景(2) -> 背景(2)","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-258610298.json","scene":"背景(46) -> 背景(46)","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-259933016.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-260184883.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-260229939.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-260324822.json","scene":"背景(1) -> 背景","moved":true,"clicked":true,"vars":0,"fps":92}
+{"file":"k4-264242361.json","scene":"背景(1) -> 背景(1)","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-265044860.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-266667319.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-266670717.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-266687120.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-268549737.json","scene":"背景(9) -> 背景(9)","moved":true,"clicked":false,"vars":0,"fps":25}
+{"file":"k4-271184068.json","scene":"背景 -> 背景","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-271243047.json","scene":"背景(2) -> 背景(2)","moved":false,"clicked":false,"vars":0,"fps":100}
+{"file":"k4-273712971.json","scene":"背景 -> 背景","moved":true,"clicked":false,"vars":0,"fps":98}
+
+有反应 3/26

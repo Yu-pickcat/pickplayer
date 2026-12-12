@@ -361,9 +361,10 @@ export class Scheduler {
     this.pollBump();
     const now = performance.now();
     const alive: Thread[] = [];
-    // 公平轮转 + 帧预算：线程多的时候从上次的断点开始跑，
-    // 跑到预算就用本轮结束（没轮到的下一帧再跑），避免一帧被百来条线程拖成几百毫秒
-    const total = this.threads.length;
+    // 本帧在跑线程时新起的线程（广播派发 / 克隆）会 push 进同一数组，
+    // 早先结尾用 alive 整体覆盖，这些新线程当帧就被丢掉 → 「点开始按钮有反应但转盘不转」。
+    const snapshot = this.threads;
+    const total = snapshot.length;
     const start = total ? this.tickCursor % total : 0;
     this.tickCursor = (start + 1) % Math.max(1, total);
     let ran = 0;
@@ -394,7 +395,7 @@ export class Scheduler {
       t.wakeAt = wait > 0 ? now + wait * 1000 : now;
       alive.push(t);
     }
-    this.threads = alive;
+    this.threads = alive.concat(snapshot.length > total ? snapshot.slice(total) : []);
     if (this.threads.length > this.peakThreads) this.peakThreads = this.threads.length;
     this.world.endTick();
   }

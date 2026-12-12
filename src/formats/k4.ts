@@ -94,6 +94,7 @@ function parseScripts(bd: unknown, issues: Issue[]): Script[] {
     const inputs: Record<string, InputValue> = {};
     const statements: Record<string, Block | null> = {};
     let next: Block | null = null;
+    const usedNames = new Map<string, number>();
     for (const [childId, c] of Object.entries(connOf(id))) {
       if (c.type === 'next') { next = build(childId, depth + 1); continue; }
       const childRaw = obj(blocks[childId]);
@@ -104,7 +105,11 @@ function parseScripts(bd: unknown, issues: Issue[]): Script[] {
       } else if (childRaw['is_output'] === true) {
         inputs[c.inputName] = { kind: 'block', block: child };
       } else {
-        statements[c.inputName] = child;
+        // 多分支「如果/否则如果」会把每个分支体挂在同一个输入名（DO）上。
+        // 直接赋值只会留下最后一个分支，改成 DO / DO1 / DO2… 依次编号，编译期按序号取回。
+        const n = usedNames.get(c.inputName) ?? 0;
+        usedNames.set(c.inputName, n + 1);
+        statements[n === 0 ? c.inputName : `${c.inputName}${n}`] = child;
       }
     }
     return normalize({ type, id, inputs, statements, fields, next }, issues);
@@ -361,16 +366,22 @@ function parseDomain(raw: unknown, issues: Issue[], depth = 0, k3 = false): Bloc
   const branches = arr(b['child_block']);
   const multi = branches.length > 0 && Array.isArray(branches[0]);
   const condLen = arr(b['conditions']).length;
-  const trailingEmpty = branches.length === condLen + 1 && !branches[condLen];
   if (multi) {
     branches.forEach((seg, i) => { statements[`DO${i}`] = chainOf(arr(seg), issues, depth + 1, k3); });
-  } else if (branches.length && condLen > 0 && (branches.length === condLen || trailingEmpty)) {
-    // K4 多分支「如果/否则如果」：child_block 与 conditions 一一对应，每格是单个积木（内部自带 next 链）。
-    // 只有「格数恰好等于条件数」才这样拆；单条件长语句体的情形格数会多于 1，走下面的整链分支。
+  } else if (branches.length && condLen >= 2 && branches.length >= condLen) {
+    // K4 多分支「如果/否则如果」：child_block 前 N 格与 conditions 一一对应，多出来的那格是否则。
+    // 早先要求「格数恰好等于条件数」，8 格 7 条件时匹配不上，于是整摞被当成一条链塞进 DO，
+    // 除第一分支外全是空壳（抽奖转盘之类只在 var==1 时才转，就是这条根因）。
     for (let i = 0; i < condLen; i += 1) {
       const one = branches[i];
       statements[`DO${i}`] = one ? parseDomain(one, issues, depth + 1, k3) : null;
     }
+    if (branches.length > condLen) {
+      statements['ELSE'] = chainOf(branches.slice(condLen), issues, depth + 1, k3);
+    }
+  } else if (branches.length && condLen === 1 && branches.length === 1) {
+    const one = branches[0];
+    statements['DO0'] = one ? parseDomain(one, issues, depth + 1, k3) : null;
   } else if (branches.length) {
     statements['DO'] = chainOf(branches, issues, depth + 1, k3);
   }
