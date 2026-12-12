@@ -761,6 +761,53 @@ export class World {
     return d <= (Math.abs(one.scale) + Math.abs(two.scale)) * 0.8;
   }
 
+  /** 「碰到颜色 <#RRGGBB>?」：拿舞台当前像素，在角色外框一圈取样判断是否贴到该颜色 */
+  bumpIntoColor(actor: unknown, color: unknown): boolean {
+    const a = this.resolveActor(actor) ?? this.current;
+    const ctx = this.ctx;
+    if (!a || !ctx) return false;
+    const hex = this.str(color).replace('#', '');
+    if (hex.length < 6) return false;
+    const want = [parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16)];
+    const canvas = ctx.canvas;
+    if (!canvas.width) return false;
+    const scale = canvas.width / this.stageWidth();
+    const style = this.styleOf(a);
+    const img = style ? this.pool.get(style.url) : null;
+    const s = Math.abs(a.scale) / 100;
+    const w = (img?.naturalWidth || 60) * s;
+    const h = (img?.naturalHeight || 60) * s;
+    // 像素缓存：一帧内多次判断只取一次整屏数据
+    const stamp = canvas as unknown as { __ppPix?: { at: number; data: ImageData } };
+    const now = performance.now();
+    if (!stamp.__ppPix || now - stamp.__ppPix.at > 30) {
+      try {
+        stamp.__ppPix = { at: now, data: ctx.getImageData(0, 0, canvas.width, canvas.height) };
+      } catch {
+        return false;
+      }
+    }
+    const data = stamp.__ppPix.data;
+    const px = (sx: number, sy: number): boolean => {
+      const x = Math.round((this.stageWidth() / 2 + sx) * scale);
+      const y = Math.round((this.stageHeight() / 2 - sy) * scale);
+      if (x < 1 || y < 1 || x >= canvas.width - 1 || y >= canvas.height - 1) return false;
+      const i = (y * canvas.width + x) * 4;
+      const d = data.data;
+      if (d[i + 3] < 24) return false;
+      return Math.abs(d[i] - want[0]) <= 26 && Math.abs(d[i + 1] - want[1]) <= 26 && Math.abs(d[i + 2] - want[2]) <= 26;
+    };
+    const step = Math.max(1, Math.round(scale));
+    const l = a.x - w / 2, r = a.x + w / 2, t = a.y + h / 2, b = a.y - h / 2;
+    for (let x = l; x <= r; x += step) {
+      if (px(x, t + 1) || px(x, b - 1)) return true;
+    }
+    for (let y = b; y <= t; y += step) {
+      if (px(l - 1, y) || px(r + 1, y)) return true;
+    }
+    return false;
+  }
+
   /** 把积木里的角色引用解析成运行期角色：id / 克隆父 id / 角色名 / __self / __mouse */
   resolveActor(ref: unknown): RuntimeActor | null {
     const key = this.str(ref);

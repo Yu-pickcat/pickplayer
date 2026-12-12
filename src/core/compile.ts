@@ -645,6 +645,8 @@ export class Compiler {
         return;
       case 'set_camera_status':
       case 'set_camera_opcity':
+      case 'capature_or_upload_face':
+      case 'capture_or_upload_face_pic':
       case 'enable_voice_detection':
         out.push(`w.editorOnly('平台限制:摄像头/语音');`);
         return;
@@ -915,6 +917,11 @@ export class Compiler {
           out.push(`w.editorOnly('${b.type}');`);
           return;
         }
+        // 摄像头 / 人脸 / 二维码这类设备积木：标平台限制，不阻断脚本
+        if (/camera|face|qrcode/.test(b.type)) {
+          out.push(`w.editorOnly('平台限制:摄像头/语音');`);
+          return;
+        }
         throw new UnsupportedBlock(b.type, b.id);
     }
   }
@@ -1153,6 +1160,15 @@ export class Compiler {
       case 'translate_result':
         // 在线翻译结果：离线播放器没有翻译服务，按空串处理（体检会标近似）
         return "''";
+      case 'capture_or_upload_face_pic':
+        // 摄像头拍照/上传人脸：需要硬件与云端识别，返回空图占位
+        return "''";
+      case 'get_face_age':
+      case 'get_face_gender':
+      case 'get_face_expression':
+      case 'turn_on_the_qrcode_camera':
+        // 人脸/二维码识别依赖官方云服务
+        return "''";
       case 'color_size_slider':
         return '0';
       case 'timer':
@@ -1178,7 +1194,8 @@ export class Compiler {
         return 'false';
       // 碰到颜色：需要舞台像素采样，P3 渲染阶段实现；先返回 false 保证可编译
       case 'bump_into_color':
-        return 'false';
+        // 「碰到颜色?」：按舞台真实像素判断（三消类作品全靠它判连线）
+        return `w.bumpIntoColor(${strLit(b.fields['sprite'] ?? b.fields['actor'] ?? '__self')}, ${strLit(b.fields['color'] ?? b.fields['COLOR'] ?? '')})`;
       // K3 里少数积木同时存在语句/表达式两种用法，表达式位置统一静默降级
       case 'logic_empty':
         return 'undefined';
@@ -1344,6 +1361,8 @@ export class Compiler {
       }
       default:
         if (b.type.startsWith('physics2_') || b.type.startsWith('self_physics') || b.type.endsWith('_physics')) return '0';
+        // 摄像头 / 人脸 / 二维码这类感知积木一律走空值，别让整条脚本编译失败
+        if (/camera|face|qrcode/.test(b.type)) return "''";
         throw new UnsupportedBlock(b.type, b.id);
     }
   }
