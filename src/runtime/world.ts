@@ -42,6 +42,22 @@ export interface RuntimeActor {
   locals: Map<string, unknown>;
   /** 图层偏移：正数向顶层，负数向底层（Kitten 3 的「设置层级」） */
   layer?: number;
+  /** 「允许拖动」开启后，指针可以拖着角色走 */
+  draggable?: boolean;
+  /** 阵营：camp_red / camp_yellow / camp_blue / no_camp */
+  camp?: string;
+  /** 物理体（参加物理世界后才有） */
+  phys?: {
+    vx: number;
+    vy: number;
+    gravity: boolean;
+    boundary: string;
+    friction: number;
+    mass: number;
+    bounce: number;
+    allowRotate: boolean;
+    forbid: Set<string>;
+  };
 }
 
 export interface Box {
@@ -1118,6 +1134,193 @@ export class World {
       until: performance.now() + Math.max(0.2, this.num(seconds)) * 1000,
       kind,
     });
+  }
+
+  // ---- K4 外观/层级/阵营/拖拽 ----
+  /** 层级：peak 最顶层、bottom 最底层、previous/next 相对移动一层 */
+  setLayerMode(mode: unknown) {
+    const a = this.current;
+    if (!a) return;
+    const m = this.str(mode);
+    a.layer = m === 'peak' ? 1000 : m === 'bottom' ? -1000 : (a.layer ?? 0) + (m === 'previous_level' ? -1 : 1);
+  }
+
+  /** 变量显示/隐藏（HUD 变量） */
+  hiddenVars = new Set<string>();
+  showVar(name: unknown, visible: boolean) {
+    const k = this.str(name);
+    if (!k) return;
+    if (visible) this.hiddenVars.delete(k);
+    else this.hiddenVars.add(k);
+  }
+
+  /** 允许玩家拖动当前角色 */
+  setDraggable(on: boolean) {
+    const a = this.current;
+    if (a) a.draggable = on;
+  }
+
+  // ---- 轻量 2D 物理（K4 物理世界族）----
+  /** 参加/退出物理世界 */
+  setPhysics(on: boolean) {
+    const a = this.current;
+    if (!a) return;
+    if (!on) { a.phys = undefined; return; }
+    a.phys ??= { vx: 0, vy: 0, gravity: true, boundary: 'all_bounds', friction: 0, mass: 1, bounce: 0, allowRotate: false, forbid: new Set() };
+  }
+  setGravity(on: boolean) {
+    const a = this.current;
+    if (a?.phys) a.phys.gravity = on;
+  }
+  setBoundary(mode: unknown) {
+    const a = this.current;
+    if (a?.phys) a.phys.boundary = this.str(mode);
+  }
+  setFriction(v: unknown) {
+    const a = this.current;
+    if (a?.phys) a.phys.friction = Math.max(0, this.num(v));
+    else if (a) (a.phys = { vx: 0, vy: 0, gravity: true, boundary: 'not_bound', friction: Math.max(0, this.num(v)), mass: 1, bounce: 0, allowRotate: false, forbid: new Set() });
+  }
+  setMass(v: unknown) {
+    const a = this.current;
+    if (a?.phys) a.phys.mass = Math.max(0.01, this.num(v) || 1);
+  }
+  setBounce(v: unknown) {
+    const a = this.current;
+    if (a?.phys) a.phys.bounce = Math.min(1, Math.max(0, this.num(v)));
+  }
+  setAllowRotate(on: boolean) {
+    const a = this.current;
+    if (a?.phys) a.phys.allowRotate = on;
+  }
+  /** 与某个角色禁止/恢复碰撞 */
+  forbidBumpWith(id: unknown, forbid: boolean) {
+    const a = this.current;
+    if (!a?.phys) return;
+    const k = this.str(id);
+    if (!k) return;
+    if (forbid) a.phys.forbid.add(k);
+    else a.phys.forbid.delete(k);
+  }
+
+  private physLast = 0;
+  /** 每帧推进物理：重力、摩擦、边界、矩形碰撞（够大多数平台/弹球作品用） */
+  physicsStep(): void {
+    const now = performance.now();
+    const dt = this.physLast ? Math.min(1 / 30, (now - this.physLast) / 1000) : 1 / 60;
+    this.physLast = now;
+    const halfW = this.stageWidth() / 2;
+    const halfH = this.stageHeight() / 2;
+    const body = (x: RuntimeActor) => {
+      const style = this.styleOf(x);
+      const img = style ? this.pool.get(style.url) : null;
+      const s = Math.abs(x.scale) / 100;
+      return { w: (img?.naturalWidth || 40) * s, h: (img?.naturalHeight || 40) * s };
+    };
+    const moving = [...this.actors.values()].filter((a) => a.phys && a.visible);
+    for (const a of moving) {
+      const p = a.phys!;
+      if (p.gravity) p.vy -= 980 * dt;
+      // 摩擦按秒衰减，避免和帧率绑死
+      if (p.friction > 0) {
+        const k = Math.max(0, 1 - p.friction * dt);
+        p.vx *= k;
+        p.vy *= k;
+      }
+      a.x += p.vx * dt;
+      a.y += p.vy * dt;
+      // 限速：避免数值爆掉飞出场外
+      const vmax = 2500;
+      if (p.vx > vmax) p.vx = vmax; else if (p.vx < -vmax) p.vx = -vmax;
+      if (p.vy > vmax) p.vy = vmax; else if (p.vy < -vmax) p.vy = -vmax;
+      const { w, h } = body(a);
+      const bottom = p.boundary === 'bottom_bound' || p.boundary === 'left_right_bottom_bounds' || p.boundary === 'all_bounds';
+      const sides = p.boundary === 'left_right_bottom_bounds' || p.boundary === 'all_bounds';
+      const top = p.boundary === 'all_bounds';
+      if (bottom && a.y - h / 2 < -halfH) { a.y = -halfH + h / 2; p.vy = Math.abs(p.vy) * p.bounce; p.vx *= 1 - p.bounce * 0.5; }
+      if (top && a.y + h / 2 > halfH) { a.y = halfH - h / 2; p.vy = -Math.abs(p.vy) * p.bounce; }
+      if (sides) {
+        if (a.x - w / 2 < -halfW) { a.x = -halfW + w / 2; p.vx = Math.abs(p.vx) * p.bounce; }
+        if (a.x + w / 2 > halfW) { a.x = halfW - w / 2; p.vx = -Math.abs(p.vx) * p.bounce; }
+      }
+    }
+    // 物理体之间的矩形碰撞：按轴分离，撞上就停住那一轴的速度
+    for (let i = 0; i < moving.length; i += 1) {
+      for (let j = i + 1; j < moving.length; j += 1) {
+        const a = moving[i], b = moving[j];
+        const pa = a.phys!, pb = b.phys!;
+        if (pa.forbid.has(b.id) || pb.forbid.has(a.id)) continue;
+        const ba = body(a), bb = body(b);
+        const ox = (ba.w + bb.w) / 2 - Math.abs(a.x - b.x);
+        const oy = (ba.h + bb.h) / 2 - Math.abs(a.y - b.y);
+        if (ox <= 0 || oy <= 0) continue;
+        if (ox < oy) {
+          const dir = a.x < b.x ? -1 : 1;
+          a.x += dir * ox * 0.5;
+          b.x -= dir * ox * 0.5;
+          pa.vx = 0; pb.vx = 0;
+        } else {
+          const dir = a.y < b.y ? -1 : 1;
+          a.y += dir * oy * 0.5;
+          b.y -= dir * oy * 0.5;
+          pa.vy = 0; pb.vy = 0;
+        }
+      }
+    }
+  }
+
+  // ---- 拖动（「允许拖动」开启的角色跟手）----
+  dragId: string | null = null;
+  startDrag(id: string | null): boolean {
+    const a = id ? this.actors.get(id) : null;
+    if (!a || !a.draggable) return false;
+    this.dragId = id;
+    return true;
+  }
+  dragMove(x: number, y: number) {
+    const a = this.dragId ? this.actors.get(this.dragId) : null;
+    if (!a) return;
+    a.x = x;
+    a.y = y;
+  }
+  endDrag() { this.dragId = null; }
+
+  /** 阵营（对战类作品用来判断敌我） */
+  setCamp(camp: unknown) {
+    const a = this.current;
+    if (a) a.camp = this.str(camp);
+  }
+
+  /** 「说这段文字」的语音朗读：浏览器自带 TTS，失败就静默 */
+  speakWords(text: unknown) {
+    const s = this.str(text);
+    if (!s || typeof speechSynthesis === 'undefined') return;
+    try {
+      const u = new SpeechSynthesisUtterance(s);
+      u.lang = 'zh-CN';
+      speechSynthesis.speak(u);
+    } catch { /* 无语音合成环境直接忽略 */ }
+  }
+
+  // ---- 云变量：离线时落在 localStorage，保证逻辑能自我一致 ----
+  private cloudKey(name: string): string { return `pp:cloud:${name}`; }
+  cloudGet(name: string): unknown {
+    try {
+      const raw = localStorage.getItem(this.cloudKey(name));
+      if (raw === null) return 0;
+      const v = JSON.parse(raw);
+      return v;
+    } catch { return 0; }
+  }
+  cloudSet(name: string, value: unknown) {
+    if (!name) return;
+    this.vars.set(`cloud:${name}`, value);
+    try { localStorage.setItem(this.cloudKey(name), JSON.stringify(value)); } catch { /* 隐私模式忽略 */ }
+  }
+  cloudChange(name: string, delta: unknown, method: string) {
+    const cur = this.num(this.cloudGet(name));
+    const d = this.num(delta);
+    this.cloudSet(name, method === 'decrease' ? cur - d : cur + d);
   }
 
   // ---- 声音（编译层调用；id 可以是音效 id 或名字）----

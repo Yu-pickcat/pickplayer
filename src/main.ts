@@ -197,11 +197,14 @@ canvas.addEventListener('pointerdown', (e) => {
   for (const h of hits) world.markClicked(h);
   if (id) world.markClicked(id);
   pressAt = { x: e.clientX, y: e.clientY, t: performance.now(), id, hits };
+  // 「允许拖动」的角色按下即跟手
+  if (id) world.startDrag(id);
   say(`点击 (${Math.round(p.sx)},${Math.round(p.sy)}) 命中 ${id ? world.actors.get(id)?.name ?? id : '无'}`);
 });
 
 canvas.addEventListener('pointermove', (e) => {
-  syncPointer(e);
+  const p = syncPointer(e);
+  if (p && world) world.dragMove(p.sx, p.sy);
 });
 canvas.addEventListener('pointerleave', (e) => {
   syncPointer(e, false);
@@ -213,6 +216,7 @@ window.addEventListener('blur', () => {
 canvas.addEventListener('pointerup', (e) => {
   if (!world) return;
   syncPointer(e, false);
+  world.endDrag();
   if (!pressAt) return;
   const dx = e.clientX - pressAt.x;
   const dy = e.clientY - pressAt.y;
@@ -236,6 +240,8 @@ canvas.addEventListener('pointerup', (e) => {
       if (deep.length) scheduler?.tapBest(deep);
     }
   }
+  // 空白处点击也算：场景（背景）自己的「点击」脚本
+  scheduler?.tapStage();
 });
 
 // 键盘事件 → 维护按下集合（供「按下某键」积木）+ 触发「当按下某键」

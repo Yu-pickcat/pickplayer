@@ -239,10 +239,38 @@ export class Compiler {
         out.push(`w.editorOnly('show_ranking');`);
         return;
       case 'set_scene_transition':
-        out.push(`w.editorOnly('set_scene_transition');`);
+        // 转场动画只是观感，切场景本身照常执行，不再整体降级
+        return;
+      case 'set_theatre_layer':
+        out.push(`w.setLayerMode(${strLit(b.fields['layer'] ?? 'peak')});`);
+        return;
+      case 'show_hide_variable':
+        out.push(`w.showVar(${strLit(b.fields['VAR'] ?? '')}, ${b.fields['FUNC'] !== 'hide'});`);
+        return;
+      case 'set_draggable':
+      case 'self_set_draggable':
+        out.push(`w.setDraggable(true);`);
+        return;
+      case 'self_set_role_camp':
+        out.push(`w.setCamp(${strLit(b.fields['role_camp'] ?? '')});`);
+        return;
+      case 'play_words_audio':
+        out.push(`w.speakWords(${this.exprOf(b, 'text', '')});`);
+        return;
+      case 'create_stage_dialog':
+        out.push(`w.say(${this.exprOf(b, 'text', '')}, 2);`);
+        return;
+      case 'set_midimusic_instrument':
+      case 'play_midimusic':
+      case 'play_midimusic_till_end':
+        // MIDI 音源在浏览器里没有对应实现，先当静音处理；但脚本要能继续跑，不能整条退解释器
         return;
       case 'change_cloud_variable':
+        out.push(`w.cloudChange(${strLit(b.fields['valname'] ?? '')}, ${this.nIn(b.inputs['n'] ?? b.inputs['value'], 1)}, ${strLit(b.fields['method'] ?? 'increase')});`);
+        return;
       case 'cloud_variables_set':
+        out.push(`w.cloudSet(${strLit(b.fields['VAR'] ?? '')}, ${this.exprOf(b, 'VALUE', 0)});`);
+        return;
       case 'cloud_lists_append':
       case 'cloud_lists_delete':
         out.push(`w.editorOnly('${b.type}');`);
@@ -278,15 +306,26 @@ export class Compiler {
       case 'set_theatre_layer':
       case 'show_hide_variable':
       case 'self_set_role_camp':
-      case 'physics2_set_boundary':
       case 'physics2_set_speed':
-      case 'physics2_set_actor_as':
-      case 'physics2_enable_force':
       case 'physics2_apply_force':
       case 'physics2_set_gravity':
       case 'physics2_create_body':
       case 'self_set_rotation_type':
         out.push(`w.editorOnly('${b.type}');`);
+        return;
+      case 'physics2_set_boundary':
+        out.push(`w.setBoundary(${strLit(b.fields['physics_bound_type'] ?? 'not_bound')});`);
+        return;
+      case 'physics2_set_actor_as':
+      case 'self_enable_physics':
+      case 'self_physics_enable': {
+        const mode = b.fields['physics_body_type'] ?? b.fields['is_enable'] ?? b.fields['VALUE'] ?? '';
+        const on = mode === 'attend_physics_world' || mode === 'true' || mode === '1';
+        out.push(`w.setPhysics(${on});`);
+        return;
+      }
+      case 'physics2_enable_force':
+        out.push(`w.setGravity(${b.fields['is_enable'] !== 'false'});`);
         return;
       case 'self_bounce_off_edge':
         out.push('w.bounceOffEdge();');
@@ -363,11 +402,20 @@ export class Compiler {
         out.push('w.restart();');
         return;
       case 'play_video':
-      case 'play_words_audio':
-      case 'physics2_set_texture':
       case 'physics2_set_resilience':
       case 'set_draggable':
         out.push(`w.editorOnly('${b.type}');`);
+        return;
+      case 'translate':
+        // 离线不做真翻译，空操作，别让整条脚本编译失败
+        return;
+      case 'self_ask_listen':
+        // 语音问答：离线拿不到麦克风答案，说完就继续
+        out.push(`w.say(${this.exprOf(b, 'text', '')});`);
+        return;
+      case 'voice_recognition':
+        return;
+      case 'physics2_set_texture':
         return;
       case 'play_audio':
       case 'play_audio_2': {
@@ -464,13 +512,9 @@ export class Compiler {
         out.push('w.resetTimer();');
         return;
       case 'self_enable_physics':
-      case 'self_set_friction':
-      case 'self_set_mass':
       case 'self_set_boundary':
-      case 'self_set_density':
       case 'self_texture':
       case 'self_set_restitution':
-      case 'allow_rotate':
       case 'auto_player_run_game_ai':
       case 'auto_player_train_save_restart':
       case 'set_force':
@@ -700,8 +744,45 @@ export class Compiler {
         out.push(`return ${this.inputExpr(b.inputs['VALUE'] ?? b.inputs['value'])};`);
         return;
       }
+      // ---- 物理世界族：轻量实现（重力/摩擦/边界/矩形碰撞）----
+      case 'physics2_set_actor_as':
+      case 'self_enable_physics':
+      case 'self_physics_enable': {
+        const mode = b.fields['physics_body_type'] ?? b.fields['is_enable'] ?? b.fields['VALUE'] ?? '';
+        const on = mode === 'attend_physics_world' || mode === 'true' || mode === '1';
+        out.push(`w.setPhysics(${on});`);
+        return;
+      }
+      case 'physics2_enable_force':
+        out.push(`w.setGravity(${b.fields['is_enable'] !== 'false'});`);
+        return;
+      case 'physics2_set_boundary':
+        out.push(`w.setBoundary(${strLit(b.fields['physics_bound_type'] ?? 'not_bound')});`);
+        return;
+      case 'self_set_friction':
+        out.push(`w.setFriction(${this.nIn(b.inputs['friction'] ?? b.inputs['VALUE'], 0)});`);
+        return;
+      case 'self_set_mass':
+      case 'self_set_density':
+        out.push(`w.setMass(${this.nIn(b.inputs['mass'] ?? b.inputs['VALUE'] ?? b.inputs['density'], 1)});`);
+        return;
+      case 'physics2_set_roughness':
+        out.push(`w.setBounce(${this.nIn(b.inputs['value'] ?? b.inputs['VALUE'], 0)});`);
+        return;
+      case 'physics2_forbid_bump_with': {
+        // is_bump 为 false 表示「不碰到它」，即禁掉这一对碰撞
+        const forbid = b.fields['is_bump'] !== 'true';
+        out.push(`w.forbidBumpWith(${strLit(b.fields['sprite'] ?? '')}, ${forbid});`);
+        return;
+      }
+      case 'physics2_allow_rotate':
+      case 'allow_rotate':
+        out.push(`w.setAllowRotate(${b.fields['is_allow'] !== 'false'});`);
+        return;
+      case 'physics2_set_texture':
+        return;
       default:
-        // 物理引擎族（physics2_* / self_physics_*）：需要刚体求解器，P3 之后再实现，先统一降级
+        // 其余物理积木（材质、渲染层等）仍降级，但脚本可以继续跑
         if (b.type.startsWith('physics2_') || b.type.startsWith('self_physics') || b.type.endsWith('_physics')) {
           out.push(`w.editorOnly('${b.type}');`);
           return;
@@ -819,6 +900,14 @@ export class Compiler {
       case 'multiline_text':
       case 'shadow_text':
         return JSON.stringify(b.fields['TEXT'] ?? '');
+      case 'translate':
+        // 离线不做真翻译，原样返回待翻译文本
+        return this.inputExpr(pickInput(b, 'TEXT') ?? pickInput(b, 'text'), '');
+      case 'calculate':
+        // 「计算」表达式：离线不解析公式串，返回 0 兜底，避免整条脚本失败
+        return '0';
+      case 'get_voice_answer':
+        return JSON.stringify('');
       case 'logic_boolean':
         return b.fields['BOOL'] === 'true' ? 'true' : 'false';
       case 'variables_get':

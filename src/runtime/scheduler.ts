@@ -109,6 +109,18 @@ export class Scheduler {
     }
   }
 
+  /** 点击舞台空白处：场景自身挂的点击脚本也要触发（很多作品的「点击开始」写在背景上） */
+  tapStage(): void {
+    const scene = this.world.project.scenes.find((s) => s.id === this.world.scene.id);
+    if (!scene || !scene.scripts.length) return;
+    const ctx = this.sceneActor();
+    for (const script of scene.scripts) {
+      if (script.hat === 'on_tap' || script.hat === 'sprite_on_tap' || script.hat === 'start_on_click' || script.hat === 'on_click') {
+        this.launch(ctx, script);
+      }
+    }
+  }
+
   /** 场景本身也能挂脚本（K4/K3 的「背景」程序段），必须一起编译，否则整段游戏逻辑不跑 */
   private prepareSceneScripts(): void {
     const scene = this.world.project.scenes.find((s) => s.id === this.world.scene.id);
@@ -343,6 +355,7 @@ export class Scheduler {
 
   tick(): void {
     this.world.beginTick();
+    this.world.physicsStep();
     this.world.updateGraduals();
     this.pollWhen();
     this.pollBump();
